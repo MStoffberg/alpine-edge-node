@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone='no'?>
+<!-- Avahi service definition for edge-dashboard -->
+<!-- This file is installed to /etc/avahi/services/edge-node.service -->
+<!-- Only advertises on the configured LAN interface -->
+<!-- Only advertises .local names -->
+<service-group>
+  <name replace-wildcards="yes">%h</name>
+  <service>
+    <type>_edge-node._tcp.local</type>
+    <port>8080</port>
+    <txt-record>house=House 1</txt-record>
+    <txt-record>domain=local</txt-record>
+    <txt-record>version=1.0.0</txt-record>
+  </service>
+</service-group>

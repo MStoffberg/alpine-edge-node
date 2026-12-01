@@ -1,0 +1,133 @@
+#!/sbin/openrc-run
+# Edge Dashboard OpenRC init script
+# Uses LoadWithSecrets flow: reads secrets via config file reference
+# Non-root service user (edge-dashboard) reads secrets via group membership
+
+name="Edge Dashboard"
+description="Alpine Edge Dashboard HTTP/HTTPS service"
+command="/usr/local/bin/edge-dashboard"
+command_args="-config /etc/edge-dashboard/config.yaml"
+command_user="edge-dashboard:edge-dashboard"
+command_background="yes"
+pidfile="/run/edge-dashboard.pid"
+supervisor=supervise-daemon
+output_log="/var/log/edge-dashboard/edge-dashboard.log"
+error_log="/var/log/edge-dashboard/edge-dashboard-error.log"
+
+depend() {
+    need net
+    use logger
+    after firewall
+}
+
+checkconfig() {
+    # Fail-closed: reject missing installed configuration (fail closed)
+    if [[ ! -f /etc/edge-dashboard/config.yaml ]]; then
+        eerror "config.yaml not found"
+        return 1
+    fi
+    if [[ ! -f /etc/edge-dashboard/secrets.yaml ]]; then
+        eerror "secrets.yaml not found"
+        return 1
+    fi
+    # Validate config file permissions (fail-closed)
+    local config_mode
+    config_mode=$(stat -c '%a' /etc/edge-dashboard/config.yaml 2>/dev/null) || config_mode=""
+    if [[ "$config_mode" != "640" ]]; then
+        eerror "config.yaml mode must be 0640, got $config_mode"
+        return 1
+    fi
+    local config_owner
+    config_owner=$(stat -c '%U' /etc/edge-dashboard/config.yaml 2>/dev/null) || config_owner=""
+    if [[ "$config_owner" != "root" ]]; then
+        eerror "config.yaml owner must be root, got $config_owner"
+        return 1
+    fi
+    local config_group
+    config_group=$(stat -c '%G' /etc/edge-dashboard/config.yaml 2>/dev/null) || config_group=""
+    if [[ "$config_group" != "edge-dashboard" ]]; then
+        eerror "config.yaml group must be edge-dashboard, got $config_group"
+        return 1
+    fi
+    # Validate secrets file permissions (fail-closed)
+    local secrets_mode
+    secrets_mode=$(stat -c '%a' /etc/edge-dashboard/secrets.yaml 2>/dev/null) || secrets_mode=""
+    if [[ "$secrets_mode" != "600" && "$secrets_mode" != "640" ]]; then
+        eerror "secrets.yaml mode must be 0600 or 0640, got $secrets_mode"
+        return 1
+    fi
+    local secrets_owner
+    secrets_owner=$(stat -c '%U' /etc/edge-dashboard/secrets.yaml 2>/dev/null) || secrets_owner=""
+    if [[ "$secrets_owner" != "root" ]]; then
+        eerror "secrets.yaml owner must be root, got $secrets_owner"
+        return 1
+    fi
+    local secrets_group
+    secrets_group=$(stat -c '%G' /etc/edge-dashboard/secrets.yaml 2>/dev/null) || secrets_group=""
+    if [[ "$secrets_group" != "edge-dashboard" && "$secrets_group" != "root" ]]; then
+        eerror "secrets.yaml group must be edge-dashboard or root, got $secrets_group"
+        return 1
+    fi
+    # Validate config is readable by service user
+    if [[ ! -r /etc/edge-dashboard/config.yaml ]]; then
+        eerror "incorrect permissions on config.yaml"
+        return 1
+    fi
+    # Validate secrets is readable by service user (via group)
+    if [[ ! -r /etc/edge-dashboard/secrets.yaml ]]; then
+        eerror "insecure permissions on secrets.yaml"
+        return 1
+    fi
+    # Validate binary exists and is executable
+    if [[ ! -x /usr/local/bin/edge-dashboard ]]; then
+        eerror "Binary not found or not executable: /usr/local/bin/edge-dashboard"
+        return 1
+    fi
+    # Validate config syntax (using yq e, not eval)
+    if command -v yq >/dev/null 2>&1; then
+        if ! yq e '.' /etc/edge-dashboard/config.yaml >/dev/null 2>&1; then
+            eerror "Invalid YAML in config.yaml"
+            return 1
+        fi
+        if ! yq e '.' /etc/edge-dashboard/secrets.yaml >/dev/null 2>&1; then
+            eerror "Invalid YAML in secrets.yaml"
+            return 1
+        fi
+    fi
+    # Validate config has required fields (no arbitrary env expansion)
+    local required_fields=("Server.Host" "Server.Port" "Server.TLS.CertFile" "Server.TLS.KeyFile")
+    for field in "${required_fields[@]}"; do
+        if ! yq e "has(\"${field//./}\")" /etc/edge-dashboard/config.yaml 2>/dev/null | grep -q true; then
+            # Try alternate syntax
+            if ! yq e ".$(echo "$field" | sed 's/\./" /g')" /etc/edge-dashboard/config.yaml >/dev/null 2>&1; then
+                eerror "Missing required config field: $field"
+                return 1
+            fi
+        fi
+    done
+    # Secrets validation - LoadWithSecrets requires specific fields
+    if ! yq e '.Dashboard.APIKey' /etc/edge-dashboard/secrets.yaml >/dev/null 2>&1; then
+        eerror "Missing required secret: Dashboard.APIKey"
+        return 1
+    fi
+    if ! yq e '.Dashboard.SessionSecret' /etc/edge-dashboard/secrets.yaml >/dev/null 2>&1; then
+        eerror "Missing required secret: Dashboard.SessionSecret"
+        return 1
+    fi
+    return 0
+}
+
+start_pre() {
+    checkconfig || return 1
+    # Ensure log directory exists with correct permissions
+    mkdir -p /var/log/edge-dashboard
+    chown edge-dashboard:edge-dashboard /var/log/edge-dashboard
+    chmod 750 /var/log/edge-dashboard
+    return 0
+}
+
+stop_post() {
+    # Cleanup pidfile
+    rm -f /run/edge-dashboard.pid
+    return 0
+}

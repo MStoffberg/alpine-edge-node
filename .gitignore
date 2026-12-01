@@ -6,3 +6,26 @@ edge-node.env
 secrets/
 backups/
 *.log
+
+# Build outputs
+/alpine-edge-dashboard
+/edge-dashboard
+/edge-dashboard-preview*
+/edge-dashboard-prod
+/edge-dashboard-test
+
+# Local preview and acceptance artifacts
+/config.loki-preview.yaml
+/review-evidence/
+/check_selenium.py
+/simple_test.py
+/test_browser.py
+/test_mobile.py
+
+# JavaScript dependencies
+node_modules/
+
+# Local/editor files
+.DS_Store
+*.swp
+*.tmp

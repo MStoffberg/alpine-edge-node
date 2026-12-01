@@ -1,0 +1,31 @@
+{
+  "name": "edge-dashboard-web",
+  "version": "1.0.0",
+  "description": "Edge Dashboard Web Assets",
+  "main": "app.js",
+  "scripts": {
+    "test": "jest --verbose",
+    "test:watch": "jest --watch"
+  },
+  "devDependencies": {
+    "@babel/core": "^8.1.4",
+    "@babel/preset-env": "^8.1.4",
+    "babel-jest": "^30.5.2",
+    "jest": "^29.7.0",
+    "jest-environment-jsdom": "^29.7.0",
+    "jsdom": "^31.0.1"
+  },
+  "jest": {
+    "testEnvironment": "jsdom",
+    "testMatch": [
+      "**/*.test.js"
+    ],
+    "verbose": true,
+    "transformIgnorePatterns": [
+      "/node_modules/(?!(@exodus|jsdom|whatwg|html-encoding-sniffer|data-urls|domexception|webidl-conversions|tr46)/)"
+    ],
+    "setupFilesAfterEnv": [
+      "<rootDir>/jest.setup.js"
+    ]
+  }
+}
