@@ -85,6 +85,7 @@ func NewAdGuardCollector(apiURL, password string) *AdGuardCollector {
 		password: password,
 		client: httpclient.NewSafeClient(
 			httpclient.WithAllowedHosts(allowedHosts...),
+			httpclient.WithAllowPrivateIPs(),
 			httpclient.WithTimeout(5*time.Second),
 		),
 	}

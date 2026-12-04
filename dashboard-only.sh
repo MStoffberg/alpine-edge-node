@@ -14,7 +14,7 @@ Options:
   --install-dir DIR      Binary install directory (default: /usr/local/bin)
   --user USER            Service user (default: edge-dashboard)
   --group GROUP          Service group (default: edge-dashboard)
-  --port PORT            Dashboard port (default: 8080)
+  --port PORT            Dashboard port (default: 80)
   --bind ADDRESS         Bind address (default: 127.0.0.1)
   --hostname NAME        Node hostname (default: edge-node)
   --house-name NAME      House name (default: House 1)
@@ -41,7 +41,7 @@ CONFIG_DIR="/etc/edge-dashboard"
 INSTALL_DIR="/usr/local/bin"
 SERVICE_USER="edge-dashboard"
 SERVICE_GROUP="edge-dashboard"
-PORT=8080
+PORT=80
 BIND="127.0.0.1"
 HOSTNAME="edge-node"
 HOUSE_NAME="House 1"
@@ -180,6 +180,13 @@ BINARY_DEST="$INSTALL_DIR/edge-dashboard"
 run cp "$BINARY_PATH" "$BINARY_DEST"
 run chown root:root "$BINARY_DEST"
 run chmod 755 "$BINARY_DEST"
+if ((PORT < 1024)); then
+    command -v setcap >/dev/null || {
+        printf 'setcap is required for privileged port %d (install libcap-setcap).\n' "$PORT" >&2
+        exit 1
+    }
+    run setcap 'cap_net_bind_service=+ep' "$BINARY_DEST"
+fi
 printf 'Installed binary: %s\n' "$BINARY_DEST"
 
 # 6. Install OpenRC init script
@@ -242,5 +249,9 @@ printf 'Secrets:    %s (edit and set permissions)\n' "$SECRETS_FILE"
 printf 'Binary:     %s\n' "$BINARY_DEST"
 printf 'Service:    edge-dashboard (OpenRC)\n'
 printf 'Logs:       /var/log/edge-dashboard/\n'
-printf 'Dashboard:  http://%s:%d/\n' "$BIND" "$PORT"
+if ((PORT == 80)); then
+    printf 'Dashboard:  http://%s/\n' "$BIND"
+else
+    printf 'Dashboard:  http://%s:%d/\n' "$BIND" "$PORT"
+fi
 printf '\nNOTE: No mDNS, no firewall rules, no NetBird/AdGuard integration.\n'

@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -67,6 +66,7 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	opts := []httpclient.Option{
 		httpclient.WithAllowedHosts(allowedHosts...),
+		httpclient.WithAllowPrivateIPs(),
 		httpclient.WithTimeout(10 * time.Second),
 		httpclient.WithMaxBodySize(1 << 20), // 1MB limit
 	}
@@ -114,13 +114,34 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("/api/v1/adguard/rewrites", s.handleAdGuardRewrites)
 	mux.HandleFunc("/api/v1/adguard/sync-state", s.handleAdGuardSyncState)
 
-	// Static assets
-	assetsFS, err := fs.Sub(s.webAssets, "web/assets")
-	if err != nil {
-		log.Printf("Error creating assets sub-FS: %v", err)
-	} else {
-		mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(assetsFS))))
-	}
+	// Static assets - serve individual embedded assets
+	mux.HandleFunc("/assets/app.js", func(w http.ResponseWriter, r *http.Request) {
+		data, err := s.webAssets.ReadFile("web/assets/app.js")
+		if err != nil {
+			http.Error(w, "Assets not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		w.Write(data)
+	})
+	mux.HandleFunc("/assets/dashboard.css", func(w http.ResponseWriter, r *http.Request) {
+		data, err := s.webAssets.ReadFile("web/assets/dashboard.css")
+		if err != nil {
+			http.Error(w, "Assets not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/css")
+		w.Write(data)
+	})
+	mux.HandleFunc("/assets/index.html", func(w http.ResponseWriter, r *http.Request) {
+		data, err := s.webAssets.ReadFile("web/assets/index.html")
+		if err != nil {
+			http.Error(w, "Assets not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(data)
+	})
 
 	// Favicon - return 204 to avoid 404 noise
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
@@ -402,17 +423,12 @@ func (s *Server) handleAdGuardRewrites(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch r.Method {
-	case "GET":
-		s.handleAdGuardRewritesGet(w, r)
-	case "POST":
-		s.handleAdGuardRewritesPost(w, r)
-	case "DELETE":
-		s.handleAdGuardRewritesDelete(w, r)
-	default:
-		w.Header().Set("Allow", "GET, POST, DELETE")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	s.handleAdGuardRewritesGet(w, r)
 }
 
 func (s *Server) handleAdGuardRewritesGet(w http.ResponseWriter, r *http.Request) {
@@ -784,10 +800,10 @@ func corsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 
-		// Handle preflight OPTIONS requests
-		if r.Method == "OPTIONS" {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		// The dashboard is read-only; preflight advertises GET only.
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -823,19 +839,8 @@ func getNonce(r *http.Request) string {
 
 func methodRestrictionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Allow POST/DELETE for adguard rewrites endpoint
-		if r.URL.Path == "/api/v1/adguard/rewrites" {
-			if r.Method != "GET" && r.Method != "POST" && r.Method != "DELETE" && r.Method != "OPTIONS" {
-				w.Header().Set("Allow", "GET, POST, DELETE, OPTIONS")
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			next.ServeHTTP(w, r)
-			return
-		}
-		// Only allow GET and OPTIONS for other endpoints
-		if r.Method != "GET" && r.Method != "OPTIONS" {
-			w.Header().Set("Allow", "GET, OPTIONS")
+		if r.Method != http.MethodGet && r.Method != http.MethodOptions {
+			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}

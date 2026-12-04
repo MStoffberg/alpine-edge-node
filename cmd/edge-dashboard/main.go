@@ -18,7 +18,7 @@ import (
 	"github.com/MStoffberg/alpine-edge-node/internal/discovery"
 )
 
-//go:embed web/assets/*
+//go:embed web/assets/index.html web/assets/app.js web/assets/dashboard.css
 var webAssets embed.FS
 
 var (

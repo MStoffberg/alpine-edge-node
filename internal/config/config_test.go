@@ -175,8 +175,8 @@ func TestConfig_Validate(t *testing.T) {
 func TestConfig_DefaultValues(t *testing.T) {
 	config := DefaultConfig()
 
-	if config.Dashboard.Port != 8080 {
-		t.Errorf("Default dashboard port = %d, want 8080", config.Dashboard.Port)
+	if config.Dashboard.Port != 80 {
+		t.Errorf("Default dashboard port = %d, want 80", config.Dashboard.Port)
 	}
 	if config.Dashboard.Bind != "127.0.0.1" {
 		t.Errorf("Default dashboard bind = %q, want 127.0.0.1", config.Dashboard.Bind)

@@ -104,7 +104,7 @@ func DefaultConfig() *Config {
 			HouseName: "House 1",
 		},
 		Dashboard: DashboardConfig{
-			Port:  8080,
+			Port:  80,
 			Bind:  "127.0.0.1",
 			Theme: "system",
 		},

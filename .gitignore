@@ -13,6 +13,7 @@ backups/
 /edge-dashboard-preview*
 /edge-dashboard-prod
 /edge-dashboard-test
+/edge-dashboard-candidate
 
 # Local preview and acceptance artifacts
 /config.loki-preview.yaml

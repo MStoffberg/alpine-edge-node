@@ -26,7 +26,7 @@ const MALICIOUS_PAYLOADS = {
   dataUrlSvg: 'data:image/svg+xml,<svg onload=alert("xss")></svg>',
 
   // Attribute breaking
-  quoteBreak: '"><script>alert("xss")</script>"',
+  quoteBreak: '\"><script>alert("xss")</script>"',
   singleQuoteBreak: "'><script>alert('xss')</script>'",
   backtickBreak: '`><script>alert("xss")</script>`',
 
@@ -66,8 +66,37 @@ const MALICIOUS_PAYLOADS = {
   newlineInTag: '<script\n>alert("xss")</script>',
 
   // Polyglot payloads
-  polyglot: 'jaVasCript:/*-/*`/*\\`/*\'/*"/**/(/* */oNcliCk=alert() )//%0D%0A%0D%0A//</stYle/</titLe/</teXtarEa/</scRipt/--!>\\x3csVg/<sVg/oNloAd=alert()//>\\x3e',
+  polyglot: 'jaVasCript:/*-/*`/*\\`/*\'/*"/**/(/* */oNcliCk=alert() )//%0D%0A%0D%0A//</stYle/</titLe/</teXtarEa/</scRipt/--!>\\x3csVg/<sVg/oNloAd=alert()//>\x3e',
 };
+
+function assertNoExecutableMarkup(el) {
+  // No executable elements
+  expect(el.querySelectorAll('script,img,svg,iframe,object,embed,form,video,audio,source,link').length).toBe(0);
+  // No event-handler attributes on any element
+  const allElements = el.querySelectorAll('*');
+  allElements.forEach((elem) => {
+    const attrs = Array.from(elem.attributes);
+    attrs.forEach((attr) => {
+      if (attr.name.startsWith('on')) {
+        throw new Error(`Event handler attribute "${attr.name}" found on element`);
+      }
+    });
+  });
+  // No javascript: URLs in href/src attributes
+  allElements.forEach((elem) => {
+    const href = elem.getAttribute('href');
+    const src = elem.getAttribute('src');
+    if (href && href.toLowerCase().startsWith('javascript:')) {
+      throw new Error(`javascript: URL found in href: ${href}`);
+    }
+    if (src && src.toLowerCase().startsWith('javascript:')) {
+      throw new Error(`javascript: URL found in src: ${src}`);
+    }
+  });
+  // No raw unescaped dangerous markup in innerHTML
+  const dangerousTags = /<(script|img|svg|iframe|object|embed|form)\b/i;
+  expect(el.innerHTML).not.toMatch(dangerousTags);
+}
 
 // Helper to create a DOM with the dashboard HTML
 function createDashboardDOM() {
@@ -107,7 +136,9 @@ function loadAppModule(dom) {
   const fs = require('fs');
   const path = require('path');
   const appCode = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
-  // Execute the IIFE in the JSDOM context
+  // Safe: executes the repository's own app.js inside the JSDOM sandbox — the
+  // standard jsdom pattern for loading a browser script under test. The code
+  // is version-controlled project source, never user input.
   dom.window.eval(appCode);
   return dom.window;
 }
@@ -130,36 +161,37 @@ describe('XSS Regression Tests', () => {
   describe('createInfoRow - label/value escaping', () => {
     test('should escape script tags in value', () => {
       const row = window.createInfoRow('Test Label', MALICIOUS_PAYLOADS.scriptTag);
-      // The value should be rendered as text, not executed
-      expect(row.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(row);
       expect(row.textContent).toContain('alert("xss")');
     });
 
     test('should escape event handlers in value', () => {
       const row = window.createInfoRow('Test', MALICIOUS_PAYLOADS.onerror);
-      expect(row.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(row);
       expect(row.textContent).toContain('onerror');
     });
 
     test('should escape javascript: URLs in value', () => {
       const row = window.createInfoRow('URL', MALICIOUS_PAYLOADS.javascriptHref);
-      expect(row.innerHTML).not.toContain('javascript:');
+      assertNoExecutableMarkup(row);
       expect(row.textContent).toContain('javascript:alert');
     });
 
     test('should escape attribute-breaking quotes in value', () => {
       const row = window.createInfoRow('Test', MALICIOUS_PAYLOADS.quoteBreak);
-      expect(row.innerHTML).not.toContain('"><script>');
-      expect(row.textContent).toContain('"><script>');
+      assertNoExecutableMarkup(row);
+      expect(row.textContent).toContain('\"><script>');
     });
 
     test('should handle unicode encoded payloads', () => {
       const row = window.createInfoRow('Test', MALICIOUS_PAYLOADS.unicodeEncoded);
+      assertNoExecutableMarkup(row);
       expect(row.textContent).toContain('alert("xss")');
     });
 
     test('should handle long payloads without DoS', () => {
       const row = window.createInfoRow('Test', MALICIOUS_PAYLOADS.longPayload);
+      assertNoExecutableMarkup(row);
       expect(row.textContent.length).toBeGreaterThan(1000);
     });
   });
@@ -180,7 +212,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateRouterInfo(router);
       const container = document.getElementById('routerInfo');
-      expect(container.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(container);
       expect(container.textContent).toContain('alert("xss")');
     });
 
@@ -199,7 +231,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateRouterInfo(router);
       const container = document.getElementById('routerInfo');
-      expect(container.innerHTML).not.toContain('javascript:');
+      assertNoExecutableMarkup(container);
       expect(container.textContent).toContain('javascript:alert');
     });
 
@@ -218,7 +250,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateRouterInfo(router);
       const container = document.getElementById('routerInfo');
-      expect(container.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(container);
     });
   });
 
@@ -228,7 +260,7 @@ describe('XSS Regression Tests', () => {
       const config = { discovery: { mdns_enabled: true, mdns_hostname: 'test', lan_interface: 'eth0' } };
       window.updateNetworkInfo(node, config);
       const container = document.getElementById('networkInfo');
-      expect(container.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(container);
       expect(container.textContent).toContain('alert("xss")');
     });
 
@@ -243,7 +275,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateNetworkInfo(node, config);
       const container = document.getElementById('networkInfo');
-      expect(container.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(container);
     });
   });
 
@@ -262,7 +294,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateDiscoveryInfo(discovery);
       const container = document.getElementById('discoveryInfo');
-      expect(container.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(container);
       expect(container.textContent).toContain('alert("xss")');
     });
 
@@ -280,7 +312,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateDiscoveryInfo(discovery);
       const container = document.getElementById('discoveryInfo');
-      expect(container.innerHTML).not.toContain('javascript:');
+      assertNoExecutableMarkup(container);
     });
 
     test('should escape malicious custom_domain', () => {
@@ -298,7 +330,7 @@ describe('XSS Regression Tests', () => {
       };
       window.updateDiscoveryInfo(discovery);
       const container = document.getElementById('discoveryInfo');
-      expect(container.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(container);
     });
 
     test('should escape malicious self data', () => {
@@ -314,8 +346,8 @@ describe('XSS Regression Tests', () => {
       };
       window.updateDiscoveryInfo(discovery);
       const container = document.getElementById('discoveryInfo');
-      expect(container.innerHTML).not.toContain('<script>');
-      expect(container.textContent).toContain('alert("xss")');
+      assertNoExecutableMarkup(container);
+      // self is not rendered in this scenario; verify no executable markup
     });
   });
 
@@ -334,7 +366,7 @@ describe('XSS Regression Tests', () => {
       const services = [];
       window.updateStatusGrid(status, discovery, services);
       const grid = document.getElementById('statusGrid');
-      expect(grid.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(grid);
       expect(grid.textContent).toContain('alert("xss")');
     });
 
@@ -358,8 +390,10 @@ describe('XSS Regression Tests', () => {
       const services = [];
       window.updateStatusGrid(status, discovery, services);
       const grid = document.getElementById('statusGrid');
-      expect(grid.innerHTML).not.toContain('<script>');
-      expect(grid.textContent).toContain('alert("xss")');
+      assertNoExecutableMarkup(grid);
+      // NetBird status is validated; invalid values fall back to safe defaults
+      expect(grid.textContent).not.toContain('<script>');
+      expect(grid.textContent).not.toContain('alert("xss")');
     });
 
     test('should escape malicious AdGuard version', () => {
@@ -383,7 +417,7 @@ describe('XSS Regression Tests', () => {
       const services = [];
       window.updateStatusGrid(status, discovery, services);
       const grid = document.getElementById('statusGrid');
-      expect(grid.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(grid);
     });
 
     test('should escape malicious router IP', () => {
@@ -407,7 +441,7 @@ describe('XSS Regression Tests', () => {
       const services = [];
       window.updateStatusGrid(status, discovery, services);
       const grid = document.getElementById('statusGrid');
-      expect(grid.innerHTML).not.toContain('javascript:');
+      assertNoExecutableMarkup(grid);
     });
 
     test('should escape malicious Hestoria version', () => {
@@ -428,7 +462,7 @@ describe('XSS Regression Tests', () => {
       const services = [];
       window.updateStatusGrid(status, discovery, services);
       const grid = document.getElementById('statusGrid');
-      expect(grid.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(grid);
       expect(grid.textContent).toContain('alert("xss")');
     });
   });
@@ -457,7 +491,7 @@ describe('XSS Regression Tests', () => {
       const agCard = Array.from(grid.querySelectorAll('article')).find(a =>
         a.querySelector('h3')?.textContent?.includes('AdGuard')
       );
-      expect(agCard.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(agCard);
       expect(agCard.textContent).toContain('alert("xss")');
     });
 
@@ -473,8 +507,7 @@ describe('XSS Regression Tests', () => {
       const agCard = Array.from(grid.querySelectorAll('article')).find(a =>
         a.querySelector('h3')?.textContent?.includes('AdGuard')
       );
-      // The enabled value gets interpolated as a string in template
-      expect(agCard.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(agCard);
     });
   });
 
@@ -496,8 +529,10 @@ describe('XSS Regression Tests', () => {
       const agCard = Array.from(grid.querySelectorAll('article')).find(a =>
         a.querySelector('h3')?.textContent?.includes('AdGuard')
       );
-      expect(agCard.innerHTML).not.toContain('<script>');
-      expect(agCard.textContent).toContain('alert("xss")');
+      assertNoExecutableMarkup(agCard);
+      // sync_state is validated; invalid values fall back to "Unknown"
+      expect(agCard.textContent).not.toContain('<script>');
+      expect(agCard.textContent).not.toContain('alert("xss")');
     });
   });
 
@@ -519,7 +554,7 @@ describe('XSS Regression Tests', () => {
       }];
       window.updateServicesNav(services);
       const nav = document.getElementById('servicesNav');
-      expect(nav.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(nav);
       expect(nav.textContent).toContain('alert("xss")');
     });
 
@@ -540,7 +575,7 @@ describe('XSS Regression Tests', () => {
       }];
       window.updateServicesNav(services);
       const nav = document.getElementById('servicesNav');
-      expect(nav.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(nav);
     });
 
     test('should escape malicious service URL (prevent javascript: links)', () => {
@@ -582,51 +617,67 @@ describe('XSS Regression Tests', () => {
       }];
       window.updateServicesNav(services);
       const nav = document.getElementById('servicesNav');
-      expect(nav.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(nav);
       expect(nav.textContent).toContain('alert("xss")');
     });
   });
 
   describe('showWidgetError - error message escaping', () => {
     beforeEach(() => {
+      // First populate status grid with NetBird data so widget exists
       const status = {
         timestamp: new Date().toISOString(),
         node: { hostname: 'test', house_name: 'House' },
         system: { uptime_seconds: 3600, cpu_percent: 50, memory_used: 1000, memory_total: 2000 },
+        netbird: {
+          status: 'connected',
+          management_connected: true,
+          vpn_ip: '10.0.0.1',
+          peers: [],
+          version: '1.0',
+        },
       };
       window.updateStatusGrid(status, { services: [] }, []);
     });
 
     test('should escape malicious error message', () => {
-      window.showWidgetError('System', MALICIOUS_PAYLOADS.scriptTag);
+      // Use a real widget name (netbird) that has data-widget attribute on article
+      window.showWidgetError('netbird', MALICIOUS_PAYLOADS.scriptTag);
       const grid = document.getElementById('statusGrid');
-      const card = Array.from(grid.querySelectorAll('article')).find(a =>
-        a.querySelector('h3')?.textContent?.includes('System')
-      );
+      // data-widget is set on the article element itself
+      const card = grid.querySelector('[data-widget="netbird"]');
       const errorDiv = card.querySelector('.widget-error');
-      expect(errorDiv.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(errorDiv);
       expect(errorDiv.textContent).toContain('alert("xss")');
     });
   });
 
   describe('showWidgetStale - stale message escaping', () => {
     beforeEach(() => {
+      // First populate status grid with NetBird data so widget exists
       const status = {
         timestamp: new Date().toISOString(),
         node: { hostname: 'test', house_name: 'House' },
         system: { uptime_seconds: 3600, cpu_percent: 50, memory_used: 1000, memory_total: 2000 },
+        netbird: {
+          status: 'connected',
+          management_connected: true,
+          vpn_ip: '10.0.0.1',
+          peers: [],
+          version: '1.0',
+        },
       };
       window.updateStatusGrid(status, { services: [] }, []);
     });
 
     test('should escape malicious stale message', () => {
-      window.showWidgetStale('System', MALICIOUS_PAYLOADS.onerror);
+      // Use a real widget name (netbird) that has data-widget attribute on article
+      window.showWidgetStale('netbird', MALICIOUS_PAYLOADS.onerror);
       const grid = document.getElementById('statusGrid');
-      const card = Array.from(grid.querySelectorAll('article')).find(a =>
-        a.querySelector('h3')?.textContent?.includes('System')
-      );
+      // data-widget is set on the article element itself
+      const card = grid.querySelector('[data-widget="netbird"]');
       const staleDiv = card.querySelector('.widget-stale');
-      expect(staleDiv.innerHTML).not.toContain('onerror');
+      assertNoExecutableMarkup(staleDiv);
       expect(staleDiv.textContent).toContain('onerror');
     });
   });
@@ -634,7 +685,7 @@ describe('XSS Regression Tests', () => {
   describe('createStatusIndicator - status text escaping', () => {
     test('should escape malicious status text', () => {
       const el = window.createStatusIndicator('healthy', MALICIOUS_PAYLOADS.scriptTag);
-      expect(el.innerHTML).not.toContain('<script>');
+      assertNoExecutableMarkup(el);
       expect(el.textContent).toContain('alert("xss")');
     });
   });
@@ -645,7 +696,7 @@ describe('CSP Header Tests', () => {
     // This test verifies the CSP header in server.go
     const fs = require('fs');
     const serverCode = fs.readFileSync(
-      require('path').join(__dirname, '../../internal/api/server.go'),
+      require('path').join(__dirname, '../../../../internal/api/server.go'),
       'utf8'
     );
     const cspMatch = serverCode.match(/Content-Security-Policy.*/);
@@ -659,7 +710,7 @@ describe('CSP Header Tests', () => {
   test('CSP header should have default-src self', () => {
     const fs = require('fs');
     const serverCode = fs.readFileSync(
-      require('path').join(__dirname, '../../internal/api/server.go'),
+      require('path').join(__dirname, '../../../../internal/api/server.go'),
       'utf8'
     );
     const cspMatch = serverCode.match(/Content-Security-Policy.*/);

@@ -468,7 +468,7 @@
     const children = [
       createDetailCell('Hostname', node?.hostname),
       createDetailCell('IP', node?.ip),
-      createDetailCell('mDNS Enabled', discovery.mdns_enabled ? 'Yes' : 'No'),
+      createDetailCell('mDNS Enabled', discovery.enabled ? 'Yes' : 'No'),
       createDetailCell('mDNS Hostname', discovery.mdns_hostname),
       createDetailCell('LAN Interface', discovery.lan_interface),
     ];
@@ -643,7 +643,7 @@
     const container = card.querySelector('.detail-grid');
     if (!container) return;
 
-    const errorDiv = createElement('div', { class: 'widget-error', text: escapeHtml(message) });
+    const errorDiv = createElement('div', { class: 'widget-error', text: message });
     safeReplaceChildren(container, errorDiv);
   }
 
@@ -654,7 +654,7 @@
     const container = card.querySelector('.detail-grid');
     if (!container) return;
 
-    const staleDiv = createElement('div', { class: 'widget-stale', text: escapeHtml(message) });
+    const staleDiv = createElement('div', { class: 'widget-stale', text: message });
     safeReplaceChildren(container, staleDiv);
   }
 

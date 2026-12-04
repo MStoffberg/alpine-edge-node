@@ -105,58 +105,26 @@ validate_path() {
     return 0
 }
 
-# Uninstall function - removes only dashboard-owned state
+# Uninstall delegates to the ownership-aware helper so firewall and Avahi state
+# are restored through the same canonical code path used by installation.
 uninstall_dashboard() {
-    printf '=== Uninstalling edge-dashboard ===\n'
-
-    # Stop and disable service
-    run rc-service edge-dashboard stop 2>/dev/null || true
-    run rc-update del edge-dashboard default 2>/dev/null || true
-
-    # Remove init script
-    run rm -f /etc/init.d/edge-dashboard
-
-    # Remove binary
-    run rm -f "$install_dir/edge-dashboard"
-
-    # Remove config and secrets (dashboard-owned only)
-    run rm -f "$config_dir/config.yaml"
-    run rm -f "$config_dir/secrets.yaml"
-    # Remove config dir if empty
-    run rmdir "$config_dir" 2>/dev/null || true
-
-    # Remove log directory
-    run rm -rf "$log_dir"
-
-    # Remove Avahi service
-    run rm -f /etc/avahi/services/edge-node.service
-    run rmdir /etc/avahi/services 2>/dev/null || true
-
-    # Remove dashboard firewall rules (if they exist)
-    run rm -f /etc/edge-node/firewall-dashboard.nft
-    run rc-service edge-firewall-dashboard stop 2>/dev/null || true
-    run rc-update del edge-firewall-dashboard default 2>/dev/null || true
-    run rm -f /etc/init.d/edge-firewall-dashboard
-
-    # Remove service user/group (only if no other processes use them)
-    if [[ $dry_run -eq 0 ]]; then
-        if ! pgrep -u edge-dashboard >/dev/null 2>&1; then
-            deluser edge-dashboard 2>/dev/null || true
-            delgroup edge-dashboard 2>/dev/null || true
-        fi
-    else
-        printf '[DRY-RUN] deluser edge-dashboard\n'
-        printf '[DRY-RUN] delgroup edge-dashboard\n'
-    fi
-
-    printf 'Uninstall complete. Administrator state preserved.\n'
+    local script_dir helper
+    script_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    helper="$script_dir/uninstall.sh"
+    [[ -f "$helper" ]] || {
+        printf 'uninstall.sh must be present beside provision.sh for --uninstall.\n' >&2
+        return 1
+    }
+    args=(--purge --install-dir "$install_dir" --config-dir "$config_dir")
+    [[ $dry_run -eq 1 ]] && args+=(--dry-run)
+    bash "$helper" "${args[@]}"
 }
 
 validate_path "$install_dir" "install-dir" || exit 1
 validate_path "$config_dir" "config-dir" || exit 1
 validate_path "$log_dir" "log-dir" || exit 1
 
-# Dry-run helper - NEVER uses shell eval-builtin or bash -c
+# Dry-run helper - never shells out via dynamic command construction
 run() {
     if [[ $dry_run -eq 1 ]]; then
         printf '[DRY-RUN] %s\n' "$*"
@@ -276,7 +244,7 @@ validate_config() {
         printf 'Config file not readable: %s\n' "$config" >&2
         return 1
     fi
-    # Basic YAML syntax check (using yq e, not eval)
+    # Basic YAML syntax check (using yq e, no shell expansion)
     if command -v yq >/dev/null 2>&1; then
         if ! yq e '.' "$config" >/dev/null 2>&1; then
             printf 'Config file is not valid YAML: %s\n' "$config" >&2
@@ -297,7 +265,7 @@ validate_secrets() {
         printf 'Secrets file not readable: %s\n' "$secrets" >&2
         return 1
     fi
-    # Basic YAML syntax check (using yq e, not eval)
+    # Basic YAML syntax check (using yq e, no shell expansion)
     if command -v yq >/dev/null 2>&1; then
         if ! yq e '.' "$secrets" >/dev/null 2>&1; then
             printf 'Secrets file is not valid YAML: %s\n' "$secrets" >&2
@@ -312,6 +280,7 @@ create_service_user() {
     if [[ $dry_run -eq 1 ]]; then
         printf '[DRY-RUN] addgroup -S edge-dashboard\n'
         printf '[DRY-RUN] adduser -S -D -H -G edge-dashboard -s /sbin/nologin edge-dashboard\n'
+        printf '[DRY-RUN] add edge-dashboard to netbird group and permit ICMP echo sockets for its primary group\n'
         return 0
     fi
     if ! grep -q '^edge-dashboard:' /etc/group; then
@@ -322,6 +291,20 @@ create_service_user() {
     else
         addgroup edge-dashboard edge-dashboard 2>/dev/null || true
     fi
+    if grep -q '^netbird:' /etc/group; then
+        addgroup edge-dashboard netbird 2>/dev/null || true
+    fi
+    local edge_gid ping_low ping_high
+    edge_gid=$(getent group edge-dashboard | cut -d: -f3)
+    ping_low=$(awk '{print $1}' /proc/sys/net/ipv4/ping_group_range)
+    ping_high=$(awk '{print $2}' /proc/sys/net/ipv4/ping_group_range)
+    [[ $ping_low =~ ^[0-9]+$ ]] || ping_low=$edge_gid
+    [[ $ping_high =~ ^[0-9]+$ ]] || ping_high=59999
+    ((edge_gid < ping_low)) && ping_low=$edge_gid
+    install -d -m 0755 /etc/sysctl.d
+    printf 'net.ipv4.ping_group_range = %s %s\n' "$ping_low" "$ping_high" > /etc/sysctl.d/90-edge-dashboard.conf
+    chmod 0644 /etc/sysctl.d/90-edge-dashboard.conf
+    sysctl -w "net.ipv4.ping_group_range=$ping_low $ping_high" >/dev/null
 }
 
 # Main installation
@@ -329,7 +312,10 @@ main() {
     # Validate admin user exists (after root check)
     id "$admin_user" >/dev/null 2>&1 || { printf 'Administrator account must already exist: %s\n' "$admin_user" >&2; exit 1; }
 
-    if [[ -n $ssh_key_url ]]; then
+    if [[ $dry_run -eq 1 && -n $ssh_key_url ]]; then
+        ssh_public_key='dry-run-public-key'
+        printf '[DRY-RUN] fetch SSH public key from %s\n' "$ssh_key_url"
+    elif [[ -n $ssh_key_url ]]; then
         ssh_public_key=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$ssh_key_url")
     fi
     [[ -n $ssh_public_key ]] || { printf 'No SSH public keys received.\n' >&2; exit 1; }
@@ -348,15 +334,36 @@ main() {
     printf 'Downloading commit-pinned scripts...\n'
     base="https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/$repo_commit"
     work=/root/edge-node-provisioner
-    mkdir -p "$work/lib"
-    chmod 700 "$work"
-    for file in bootstrap.sh configure-netbird.sh enable-firewall.sh finalize-ssh.sh; do
-        curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$base/$file" -o "$work/$file"
-    done
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$base/lib/edge-lib.sh" -o "$work/lib/edge-lib.sh"
-    chmod 700 "$work"/*.sh "$work/lib/edge-lib.sh"
-    # Validate script syntax
-    for file in "$work"/*.sh "$work/lib/edge-lib.sh"; do bash -n "$file"; done
+    if [[ $dry_run -eq 1 ]]; then
+        printf '[DRY-RUN] download and syntax-check commit-pinned scripts from %s\n' "$base"
+    else
+        mkdir -p "$work/lib"
+        chmod 700 "$work"
+        for file in bootstrap.sh configure-netbird.sh enable-firewall.sh finalize-ssh.sh \
+            edge-dashboard.initd enable-discovery.sh enable-firewall-dashboard.sh uninstall.sh; do
+            curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$base/$file" -o "$work/$file"
+        done
+        curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$base/lib/edge-lib.sh" -o "$work/lib/edge-lib.sh"
+        chmod 700 "$work"/*.sh "$work/lib/edge-lib.sh"
+        for file in "$work"/*.sh "$work/lib/edge-lib.sh"; do bash -n "$file"; done
+    fi
+
+    # Converge the base node first so the canonical edge_input policy exists
+    # before dashboard-owned rules are added.
+    printf 'Running core provisioning (bootstrap)...\n'
+    if [[ $dry_run -eq 1 ]]; then
+        printf '[DRY-RUN] ADMIN_USER=%s HOSTNAME_SET=%s bash %s/bootstrap.sh\n' "$admin_user" "$hostname_set" "$work"
+        printf '[DRY-RUN] bash %s/configure-netbird.sh\n' "$work"
+        ((enable_firewall)) && printf '[DRY-RUN] ENABLE | bash %s/enable-firewall.sh\n' "$work"
+    else
+        ADMIN_USER="$admin_user" HOSTNAME_SET="$hostname_set" ADMIN_SSH_PUBLIC_KEY="$ssh_public_key" \
+          EDGE_LIB="$work/lib/edge-lib.sh" bash "$work/bootstrap.sh"
+        bash "$work/configure-netbird.sh"
+        if ((enable_firewall)); then
+            printf 'ENABLE\n' | bash "$work/enable-firewall.sh"
+        fi
+    fi
+    run apk add yq avahi avahi-tools dbus
 
     # Create service user/group
     printf 'Creating service user/group...\n'
@@ -365,144 +372,83 @@ main() {
     # Create directories
     printf 'Creating directories...\n'
     ensure_dir "$install_dir" 755 root root
-    ensure_dir "$config_dir" 750 edge-dashboard edge-dashboard
+    ensure_dir "$config_dir" 750 root edge-dashboard
     ensure_dir "$log_dir" 750 edge-dashboard edge-dashboard
 
     # Install binary
     printf 'Installing dashboard binary...\n'
     install_file "$binary_path" "$install_dir/edge-dashboard" 755 root root
-    # Set capabilities for binding to privileged ports (80, 443)
-    if command -v setcap >/dev/null 2>&1; then
-        run setcap 'cap_net_bind_service=+ep' "$install_dir/edge-dashboard"
-    fi
+    # Port 80 is served by the unprivileged account with one narrow capability.
+    command -v setcap >/dev/null 2>&1 || {
+        printf 'ERROR: setcap is required for the dashboard HTTP listener.\n' >&2
+        exit 1
+    }
+    run setcap 'cap_net_bind_service=+ep' "$install_dir/edge-dashboard"
 
     # Install config (readable by service user)
     printf 'Installing dashboard config...\n'
-    install_file "$config_path" "$config_dir/config.yaml" 640 edge-dashboard edge-dashboard
+    install_file "$config_path" "$config_dir/config.yaml" 640 root edge-dashboard
 
     # Install secrets (root:edge-dashboard, 0640 - readable by service user via LoadWithSecrets)
     printf 'Installing dashboard secrets...\n'
     install_file "$secrets_path" "$config_dir/secrets.yaml" 640 root edge-dashboard
 
-    # Create OpenRC init script (LoadWithSecrets flow - no --secrets flag)
+    # Install the reviewed commit-pinned OpenRC definition.
     printf 'Creating OpenRC service...\n'
-    SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    INITD_SRC="$SCRIPT_DIR/edge-dashboard.initd"
-    if [[ -f "$INITD_SRC" ]]; then
+    INITD_SRC="$work/edge-dashboard.initd"
+    if [[ $dry_run -eq 1 ]]; then
+        install_file "$INITD_SRC" "/etc/init.d/edge-dashboard" 755 root root
+    elif [[ -f "$INITD_SRC" ]]; then
         install_file "$INITD_SRC" "/etc/init.d/edge-dashboard" 755 root root
     else
-        printf 'WARNING: edge-dashboard.initd not found at %s\n' "$INITD_SRC" >&2
+        printf 'ERROR: edge-dashboard.initd not found at %s\n' "$INITD_SRC" >&2
+        exit 1
     fi
 
-    # Install Avahi service for mDNS (edge-node.service for dashboard)
-    printf 'Installing Avahi/mDNS service...\n'
-    ensure_dir /etc/avahi/services 755 root root
-    run cat > /etc/avahi/services/edge-node.service <<'AVAHI'
-<?xml version="1.0" standalone='no'?>
-<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
-<service-group>
-  <name replace-wildcards="yes">Edge Dashboard on %h</name>
-  <service>
-    <type>_http._tcp</type>
-    <port>8080</port>
-    <txt-record>path=/</txt-record>
-  </service>
-</service-group>
-AVAHI
-    run chmod 644 /etc/avahi/services/edge-node.service
-    run rc-update add avahi-daemon default 2>/dev/null || true
-    run rc-service avahi-daemon restart 2>/dev/null || true
-
-    # Install dashboard firewall rules
-    printf 'Installing dashboard firewall rules...\n'
-    ensure_dir /etc/edge-node 755 root root
-    run cat > /etc/edge-node/firewall-dashboard.nft <<'FW'
-table inet edge_dashboard {
-  chain input {
-    type filter hook input priority -10; policy accept;
-    iifname "lo" accept
-    ct state established,related accept
-    tcp dport { 8080 } accept comment "Edge Dashboard HTTP"
-  }
-}
-FW
-    run chmod 644 /etc/edge-node/firewall-dashboard.nft
-
-    # Create firewall init script
-    run cat > /etc/init.d/edge-firewall-dashboard <<'FWINIT'
-#!/sbin/openrc-run
-description="Edge Dashboard firewall rules (table inet edge_dashboard)"
-extra_started_commands="reload"
-description_reload="Reload dashboard firewall rules"
-depend() { need net; before netbird; }
-apply_rules() {
-  if nft list table inet edge_dashboard >/dev/null 2>&1; then
-    transaction="$(mktemp /run/edge-fw-dashboard.XXXXXX)" || exit 1
-    trap 'rm -f "$transaction"' EXIT HUP INT TERM
-    chmod 600 "$transaction" || exit 1
-    printf 'delete table inet edge_dashboard\n' > "$transaction" || exit 1
-    cat /etc/edge-node/firewall-dashboard.nft >> "$transaction" || exit 1
-    nft -f "$transaction"
-  else
-    nft -f /etc/edge-node/firewall-dashboard.nft
-  fi
-}
-start() {
-  ebegin "Installing edge-dashboard firewall"
-  apply_rules
-  eend $?
-}
-reload() {
-  ebegin "Reloading edge-dashboard firewall"
-  apply_rules
-  eend $?
-}
-stop() {
-  ebegin "Removing edge-dashboard firewall"
-  nft delete table inet edge_dashboard 2>/dev/null || true
-  eend 0
-}
-FWINIT
-    run chmod 755 /etc/init.d/edge-firewall-dashboard
-    run rc-update add edge-firewall-dashboard default 2>/dev/null || true
-    run rc-service edge-firewall-dashboard start 2>/dev/null || true
-
-    # Run core provisioning (bootstrap, configure-netbird, enable-firewall)
-    printf 'Running core provisioning (bootstrap)...\n'
-    ADMIN_USER="$admin_user" HOSTNAME_SET="$hostname_set" ADMIN_SSH_PUBLIC_KEY="$ssh_public_key" \
-      EDGE_LIB="$work/lib/edge-lib.sh" bash "$work/bootstrap.sh"
-    bash "$work/configure-netbird.sh"
-
-    if ((enable_firewall)); then
-        printf 'ENABLE\n' | bash "$work/enable-firewall.sh"
+    if [[ $dry_run -eq 1 ]]; then
+        discovery_enabled=$(yq -r '.discovery.enabled // false' "$config_path")
+    else
+        discovery_enabled=$(yq -r '.discovery.enabled // false' "$config_dir/config.yaml")
+    fi
+    printf 'Converging dashboard discovery and canonical firewall policy...\n'
+    if [[ $dry_run -eq 1 ]]; then
+        printf '[DRY-RUN] bash %s/enable-discovery.sh --%s --config-dir %s --dry-run\n' \
+          "$work" "$([[ $discovery_enabled == true ]] && printf enable || printf disable)" "$config_dir"
+        printf '[DRY-RUN] bash %s/enable-firewall-dashboard.sh --enable --config-dir %s%s --dry-run\n' \
+          "$work" "$config_dir" "$([[ $discovery_enabled == true ]] && printf ' --enable-mdns')"
+    else
+        if [[ $discovery_enabled == true ]]; then
+            bash "$work/enable-discovery.sh" --enable --config-dir "$config_dir"
+            bash "$work/enable-firewall-dashboard.sh" --enable --enable-mdns --config-dir "$config_dir"
+        else
+            bash "$work/enable-discovery.sh" --disable --config-dir "$config_dir"
+            bash "$work/enable-firewall-dashboard.sh" --enable --config-dir "$config_dir"
+        fi
     fi
 
     # Enable and start edge-dashboard service
     printf 'Enabling and starting edge-dashboard service...\n'
-    run rc-update add edge-dashboard default 2>/dev/null || true
-    run rc-service edge-dashboard start 2>/dev/null || true
+    run rc-update add edge-dashboard default
+    run rc-service edge-dashboard restart
 
     # Verify service is running
     printf 'Verifying service...\n'
     if [[ $dry_run -eq 0 ]]; then
         sleep 2
-        if rc-service edge-dashboard status >/dev/null 2>&1; then
-            printf 'Service is running.\n'
-        else
-            printf 'WARNING: Service may not be running. Check logs.\n' >&2
-        fi
+        rc-service edge-dashboard status >/dev/null
+        printf 'Service is running.\n'
     else
         printf '[DRY-RUN] rc-service edge-dashboard status\n'
     fi
 
     printf '\n=== Provisioning complete ===\n'
     printf 'Binary: %s\n' "$install_dir/edge-dashboard"
-    printf 'Config: %s/config.yaml (mode 640, owner edge-dashboard:edge-dashboard)\n' "$config_dir"
+    printf 'Config: %s/config.yaml (mode 640, owner root:edge-dashboard)\n' "$config_dir"
     printf 'Secrets: %s/secrets.yaml (mode 640, owner root:edge-dashboard)\n' "$config_dir"
     printf 'Log dir: %s (mode 750, owner edge-dashboard:edge-dashboard)\n' "$log_dir"
     printf 'Service: edge-dashboard (enabled on boot)\n'
-    printf 'mDNS: edge-node._http._tcp (port 8080)\n'
-    printf 'Firewall: edge-firewall-dashboard (enabled on boot)\n'
+    printf 'Discovery: %s (Avahi confined when enabled)\n' "$discovery_enabled"
+    printf 'Firewall: canonical /etc/edge-node/firewall.nft (inet edge_input)\n'
     printf '\nNetBird is installed but not enrolled; run: netbird up\n'
     printf 'SSH is not hardened by this run; prove a separate key login before finalizing it.\n'
     printf 'Re-run this same command safely after updates.\n'

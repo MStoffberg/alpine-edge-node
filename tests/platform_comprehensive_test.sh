@@ -144,10 +144,10 @@ DISC_CONTENT=$(cat "$DISC")
 
 assert_contains "$DISC_CONTENT" '--enable' 'Enable action'
 assert_contains "$DISC_CONTENT" '--disable' 'Disable action'
-assert_contains "$DISC_CONTENT" '/etc/avahi/services/edge-node.service' 'Avahi service path'
+assert_contains "$DISC_CONTENT" '/etc/avahi/services/edge-dashboard.service' 'Avahi service path'
 assert_contains "$DISC_CONTENT" 'rc-service avahi-daemon restart' 'Restarts avahi-daemon'
-assert_contains "$DISC_CONTENT" 'udp dport 5353' 'Opens mDNS firewall'
-assert_contains "$DISC_CONTENT" 'nft delete rule' 'Removes firewall rule on disable'
+assert_contains "$DISC_CONTENT" 'enable-firewall-dashboard.sh' 'Delegates mDNS firewall'
+assert_contains "$DISC_CONTENT" 'allow-interfaces' 'Avahi confinement'
 assert_grep "$DISC" 'auto-detect.*default route' 'Auto-detect LAN interface'
 assert_contains "$DISC_CONTENT" 'dry-run' 'Dry-run support'
 

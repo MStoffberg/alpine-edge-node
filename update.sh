@@ -56,7 +56,6 @@ if [[ $DRY_RUN -eq 0 ]]; then
     [[ -f "$BINARY_PATH" ]] || { printf 'Binary not found: %s\n' "$BINARY_PATH" >&2; exit 1; }
     [[ -x "$BINARY_PATH" ]] || { printf 'Binary not executable: %s\n' "$BINARY_PATH" >&2; exit 1; }
     # Check ELF magic
-    local magic
     magic="$(head -c 4 "$BINARY_PATH" | od -An -tx1 | tr -d '[:space:]')"
     if [[ "$magic" != "7f454c46" ]]; then
         printf 'Binary is not a valid ELF executable: %s\n' "$BINARY_PATH" >&2
@@ -87,6 +86,10 @@ echo "=== Updating edge-dashboard ==="
 
 # Backup current binary
 BACKUP="$BINARY_DEST.backup.$(date +%Y%m%d%H%M%S)"
+EXISTING_CAPS=""
+if command -v getcap >/dev/null 2>&1 && [[ -e "$BINARY_DEST" ]]; then
+    EXISTING_CAPS=$(getcap "$BINARY_DEST" 2>/dev/null | awk '{print $2}')
+fi
 run cp "$BINARY_DEST" "$BACKUP"
 printf 'Backed up current binary to %s\n' "$BACKUP"
 
@@ -94,6 +97,13 @@ printf 'Backed up current binary to %s\n' "$BACKUP"
 run cp "$BINARY_PATH" "$BINARY_DEST"
 run chown root:root "$BINARY_DEST"
 run chmod 755 "$BINARY_DEST"
+if [[ -n "$EXISTING_CAPS" ]]; then
+    command -v setcap >/dev/null || {
+        printf 'setcap is required to preserve binary capabilities.\n' >&2
+        exit 1
+    }
+    run setcap "$EXISTING_CAPS" "$BINARY_DEST"
+fi
 printf 'Installed new binary: %s\n' "$BINARY_DEST"
 
 # Update OpenRC init script if present

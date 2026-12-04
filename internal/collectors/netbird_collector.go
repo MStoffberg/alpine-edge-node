@@ -34,11 +34,64 @@ type NetBirdPeer struct {
 }
 
 func ParseNetBirdStatusJSON(input string) (*NetBirdStatus, error) {
-	var status NetBirdStatus
-	if err := json.Unmarshal([]byte(input), &status); err != nil {
+	return parseNetBirdStatus([]byte(input))
+}
+
+type netBirdStatusWire struct {
+	Status              string          `json:"status"`
+	ManagementConnected bool            `json:"management_connected"`
+	VPNIP               string          `json:"peer_ip"`
+	Peers               json.RawMessage `json:"peers"`
+	Version             string          `json:"version"`
+	CLIVersion          string          `json:"cliVersion"`
+	DaemonVersion       string          `json:"daemonVersion"`
+	DaemonStatus        string          `json:"daemonStatus"`
+	NetBirdIP           string          `json:"netbirdIp"`
+	Management          struct {
+		Connected bool `json:"connected"`
+	} `json:"management"`
+}
+
+type netBirdPeersWire struct {
+	Details []NetBirdPeer `json:"details"`
+}
+
+func parseNetBirdStatus(input []byte) (*NetBirdStatus, error) {
+	var wire netBirdStatusWire
+	if err := json.Unmarshal(input, &wire); err != nil {
 		return nil, fmt.Errorf("unmarshal netbird status: %w", err)
 	}
-	return &status, nil
+	status := &NetBirdStatus{
+		Status:              wire.Status,
+		ManagementConnected: wire.ManagementConnected || wire.Management.Connected,
+		VPNIP:               wire.VPNIP,
+		Version:             wire.Version,
+	}
+	if wire.DaemonStatus != "" {
+		status.Status = wire.DaemonStatus
+	}
+	if wire.NetBirdIP != "" {
+		status.VPNIP = wire.NetBirdIP
+	}
+	if wire.DaemonVersion != "" {
+		status.Version = wire.DaemonVersion
+	} else if wire.CLIVersion != "" {
+		status.Version = wire.CLIVersion
+	}
+	if len(wire.Peers) > 0 && string(wire.Peers) != "null" {
+		if wire.Peers[0] == '[' {
+			if err := json.Unmarshal(wire.Peers, &status.Peers); err != nil {
+				return nil, fmt.Errorf("unmarshal netbird peers: %w", err)
+			}
+		} else {
+			var peers netBirdPeersWire
+			if err := json.Unmarshal(wire.Peers, &peers); err != nil {
+				return nil, fmt.Errorf("unmarshal netbird peers: %w", err)
+			}
+			status.Peers = peers.Details
+		}
+	}
+	return status, nil
 }
 
 type NetBirdCollector struct {
@@ -99,8 +152,8 @@ func (c *NetBirdCollector) CollectCLI() (*NetBirdStatus, error) {
 		}, fmt.Errorf("netbird status --json failed: %w", err)
 	}
 
-	var status NetBirdStatus
-	if err := json.Unmarshal(output, &status); err != nil {
+	status, err := parseNetBirdStatus(output)
+	if err != nil {
 		return &NetBirdStatus{
 			Configured:  true,
 			Available:   false,
@@ -122,10 +175,10 @@ func (c *NetBirdCollector) CollectCLI() (*NetBirdStatus, error) {
 	status.CollectedAt = now
 
 	c.mu.Lock()
-	c.current = &status
+	c.current = status
 	c.mu.Unlock()
 
-	return &status, nil
+	return status, nil
 }
 
 func (c *NetBirdCollector) Get() *NetBirdStatus {

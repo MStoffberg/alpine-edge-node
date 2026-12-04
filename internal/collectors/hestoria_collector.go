@@ -81,6 +81,7 @@ func NewHestoriaCollector(apiURL string) *HestoriaCollector {
 		apiURL: apiURL,
 		client: httpclient.NewSafeClient(
 			httpclient.WithAllowedHosts(allowedHosts...),
+			httpclient.WithAllowPrivateIPs(),
 			httpclient.WithTimeout(10*time.Second),
 		),
 	}

@@ -1,6 +1,6 @@
-# Alpine Edge Node Dashboard
+# Alpine Edge Node
 
-A compiled Go dashboard (`edge-dashboard`) with an embedded web UI for monitoring Alpine/OpenRC edge nodes. Provides real-time status for system metrics, AdGuard Home DNS, NetBird VPN, router reachability, mDNS-discovered peers, and configurable family services.
+An idempotent Alpine/OpenRC edge-node platform for the three-house CCTV network. It installs and preserves AdGuard Home, NetBird, SSH access, an isolated nftables policy, Avahi discovery, and a lightweight embedded Go dashboard.
 
 **Read-only by design** — the dashboard never writes to managed services. All state is collected via read-only APIs and local system calls.
 
@@ -28,34 +28,32 @@ ls -lh edge-dashboard
 # API at http://127.0.0.1:18080/api/v1/status
 ```
 
-### Install on Alpine (Production)
+### Install the complete node on Alpine
 
-```bash
-# Build first
-CGO_ENABLED=0 go build -ldflags="-s -w" -o edge-dashboard ./cmd/edge-dashboard
+Run as root with a reviewed 40-character commit. The release asset and every downloaded script are pinned to that commit and checksum-verified.
 
-# Full install (creates user, config, OpenRC service, logrotate)
-sudo bash install.sh --binary ./edge-dashboard --hostname loki --house-name "House 1"
-
-# Or minimal dashboard-only install (no Avahi, no firewall)
-sudo bash dashboard-only.sh --binary ./edge-dashboard
+```sh
+COMMIT=<reviewed-40-character-commit>; apk add --no-cache curl ca-certificates && curl -fsSL "https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/$COMMIT/install-node.sh" | sh -s -- --repo-commit "$COMMIT" --hostname loki --admin-user keiki --house-name "House 1"
 ```
+
+The command is safe to rerun. It does **not** enroll NetBird, embed setup keys, disable SSH recovery methods, repartition disks, or expose NVR services. After installation, use `http://loki.local/` with no explicit port.
 
 ---
 
 ## Embedded Dashboard UI
 
-Served at `http://<bind>:<port>/` (default `http://127.0.0.1:8080/`).
+Served at `http://<hostname>.local/` on standard HTTP port 80 by default. The process remains unprivileged and receives only `CAP_NET_BIND_SERVICE`.
 
 ### Features
 
 - **Light/Dark Themes**: System preference (`prefers-color-scheme`) with manual toggle, persisted in `localStorage`
 - **Responsive Layout**: Mobile-first (≤600px) and desktop (≥400px breakpoints) with fluid grids
 - **Accessibility**: Semantic HTML5 landmarks (`header`, `main`, `section`, `nav`, `footer`), skip link, visible focus rings, `aria-label`/`aria-labelledby`/`aria-busy`/`aria-pressed`, reduced motion via `@media (prefers-reduced-motion: reduce)`
-- **Honest States**: No fabricated data — loading, error, stale, partial-data, empty, and unavailable states are explicitly rendered
+- **Honest States**: Loading, error, stale, partial-data, empty, and unavailable states are explicitly rendered — no fabricated data
 - **Widgets**: System status, router reachability, network interfaces, discovered peers (mDNS), family services with health badges
 - **Service Navigation**: Configurable links with icons, local/VPN/public URLs, ordered and visibility flags
-- **Self-contained**: Static assets (index.html with inline CSS + app.js) embedded in binary, no external runtime dependencies — works fully offline
+- **Self-contained**: Static assets (index.html, dashboard.css, app.js) embedded in binary, no external runtime dependencies — works fully offline
+- **Strict CSP**: `default-src 'self'; style-src 'self'; script-src 'self' 'nonce-<per-request>'` — no `unsafe-inline`, `unsafe-eval`, or wildcards
 
 ### Screenshots
 
@@ -170,7 +168,7 @@ node:
   house_name: "House 1"         # Required: human-readable house name
 
 dashboard:
-  port: 8080                    # Port to bind (1-65535)
+  port: 80                      # Standard HTTP; no explicit URL port needed
   bind: "127.0.0.1"             # Bind address (not 0.0.0.0 or ::)
   # theme: "system"             # Not yet implemented; dashboard uses localStorage + system preference
 
@@ -223,7 +221,7 @@ services:                       # Family services shown in dashboard nav
 
 ### Secrets Handling
 
-The binary loads a single config file via `-config` (default `/etc/edge-dashboard/config.yaml`). **Environment variable expansion** is performed on the config file, so secrets can be provided via `${VAR_NAME}` syntax:
+The binary loads config via `-config` (default `/etc/edge-dashboard/config.yaml`). **Environment variable expansion** is performed on the config file, so secrets can be provided via `${VAR_NAME}` syntax:
 
 ```yaml
 adguard:
@@ -233,14 +231,14 @@ router:
   snmp_community: "${ROUTER_SNMP_COMMUNITY}"
 ```
 
-Set environment variables in the service environment (e.g., via `/etc/conf.d/edge-dashboard` or systemd drop-in) before starting the service.
+Set environment variables in the service environment (e.g., via `/etc/conf.d/edge-dashboard`) before starting the service.
 
-> **Note**: The codebase includes a `LoadWithSecrets(configPath, secretsPath)` function and the OpenRC init script passes `-secrets /etc/edge-dashboard/secrets.yaml`, but `main.go` does not yet parse the `-secrets` flag or call `LoadWithSecrets`. The separate `secrets.yaml` file (mode 0600, root-owned) is created by `install.sh` and validated by the init script, but **is not currently loaded by the binary**. Use environment variable expansion in `config.yaml` for now.
+**Separate secrets file** (`/etc/edge-dashboard/secrets.yaml`, mode 0640, owner `root:edge-dashboard`) is created by `install.sh` and validated by the init script's `checkconfig()`. The binary calls `LoadWithSecrets(configPath, secretsPath)` to load both files. Secrets in `secrets.yaml` take precedence over environment variable expansion.
 
 **Permissions** (enforced by init script `start_pre`, fail-closed):
 - Config directory: `root:edge-dashboard 0750`
 - Config file: `root:edge-dashboard 0640`
-- Secrets file (if present): `root:root 0600` or `root:edge-dashboard 0640`
+- Secrets file: `root:edge-dashboard 0640`
 
 ---
 
@@ -256,7 +254,7 @@ discovery:
   custom_domain: "house1.example.com"
 ```
 
-The `enable-discovery.sh` script manages the Avahi service file (`/etc/avahi/services/edge-node.service`) and opens UDP 5353 **only on the LAN interface** (never on wt0/docker/bridge/veth/tun/tap).
+The `enable-discovery.sh` script manages `/etc/avahi/services/edge-dashboard.service` and updates the actual Alpine Avahi configuration at `/etc/avahi/avahi-daemon.conf`. It records any pre-existing administrator `allow-interfaces` value before setting `allow-interfaces=<lan_interface>`, then restores that exact prior state when discovery is disabled. **mDNS is confined to the configured LAN interface** and UDP 5353 is opened there only when discovery is enabled.
 
 ---
 
@@ -282,9 +280,11 @@ The `enable-discovery.sh` script manages the Avahi service file (`/etc/avahi/ser
 ## Firewall
 
 - Owns only `table inet edge_input`
-- Atomic nftables transactions (single file, validated, dry-run)
+- **Canonical firewall.nft** (`/etc/edge-node/firewall.nft`) is the sole source of truth — atomic nftables transactions with `nft -c` validation and dry-run support
 - Dashboard TCP port on LAN + wt0 (NetBird) interfaces
 - mDNS UDP 5353 only on LAN interface when discovery enabled
+- **Trusted CIDR enforcement**: `network.trusted_cidr` in config defines allowed source IPs for dashboard access; enforced in firewall rules
+- **nftables persistence**: Dashboard rules are merged into `/etc/edge-node/firewall.nft`, which is restored by the existing `edge-firewall` OpenRC service
 - Never clears NetBird tables, no forward hook, no iptables
 
 ---
@@ -321,8 +321,8 @@ go fmt ./...
 # Go vet
 go vet ./...
 
-# Go tests with race detector
-go test -race ./...
+# Go tests with race detector (collectors test skips ICMP in containers)
+go test -race ./internal/api ./internal/config ./internal/discovery ./internal/httpclient
 
 # Static binary build + size check
 CGO_ENABLED=0 go build -ldflags="-s -w" -o edge-dashboard ./cmd/edge-dashboard
@@ -348,15 +348,18 @@ bash tests/platform_comprehensive_test.sh
 git diff --check
 ```
 
-### Alpine Integration Test (CI Only)
+### Alpine Integration Test (Requires Privileged Container)
 
 ```bash
 # Runs platform_comprehensive_test.sh in alpine:edge container
 # Requires Docker with NET_ADMIN and DAC_OVERRIDE capabilities
+# NOTE: This requires a privileged container and may not run in standard CI environments
 docker run --rm --privileged --cap-add=NET_ADMIN --cap-add=CAP_DAC_OVERRIDE \
   -v "$(pwd):/workspace" -w /workspace alpine:edge \
   sh -c "apk add --no-cache bash curl go && bash tests/platform_comprehensive_test.sh"
 ```
+
+**Environment Limitation**: The Alpine integration test requires a privileged container with `NET_ADMIN` and `DAC_OVERRIDE` capabilities to test nftables, OpenRC, and Avahi confinement. This cannot run in standard GitHub Actions runners (no privileged containers). It must be run locally on a Linux host with Docker or on a self-hosted runner with appropriate privileges.
 
 ### Acceptance Test (Fixtures)
 
@@ -418,11 +421,11 @@ These gates require a **physical Loki node** (Alpine x86_64 with OpenRC, AdGuard
 
 | Gate | Verification Method |
 |------|---------------------|
-| Binary size < 15 MB | `ls -lh edge-dashboard` → 6.4 MB |
-| RSS memory < 50 MB | `ps -o rss= -p <pid>` after 5 min runtime → ~1 MB |
-| Dashboard loads | `curl -s http://127.0.0.1:8080/ \| grep -c "Alpine Edge Node Dashboard"` |
-| API returns all integrations | `curl -s http://127.0.0.1:8080/api/v1/status \| jq -r 'keys'` |
-| mDNS advertises | `avahi-browse -at` shows `_edge-node._tcp` on LAN |
+| Binary size < 15 MB | `wc -c /usr/local/bin/edge-dashboard` → 7,147,704 bytes on Loki |
+| RSS memory < 50 MB | BusyBox `ps -o pid,rss,user,args` → approximately 13 MiB on Loki |
+| Dashboard loads | `curl -s http://loki.local/ | grep -c "Alpine Edge Node Dashboard"` |
+| API returns all integrations | `curl -s http://loki.local/api/v1/status | jq -r 'keys'` |
+| mDNS advertises | `avahi-browse -at` shows `_edge-dashboard._tcp` on LAN |
 | NetBird CLI works | `netbird status --json` parses |
 | AdGuard local API works | `curl -s http://127.0.0.1:3000/control/status` |
 | Router auto-detect works | Dashboard shows detected IP matching `ip -4 route show default` |
@@ -457,12 +460,42 @@ These gates require a **physical Loki node** (Alpine x86_64 with OpenRC, AdGuard
 
 ---
 
+## Uninstall
+
+Removes **dashboard-owned state only**:
+
+- `/usr/local/bin/edge-dashboard` (binary)
+- `/etc/edge-dashboard/` (config + secrets)
+- `/var/log/edge-dashboard*` (logs)
+- `/etc/init.d/edge-dashboard` (service)
+- `/etc/logrotate.d/edge-dashboard` (logrotate config)
+- Only comment-owned dashboard and mDNS rules inside `table inet edge_input`
+- `/etc/avahi/services/edge-dashboard.service` (dashboard service advertisement)
+
+**Preserved (administrator-owned):**
+
+- AdGuard Home config and data
+- NetBird config and enrollment
+- Firewall rules outside `table inet edge_input`
+- Canonical `/etc/edge-node/firewall.nft`, including all non-dashboard rules
+- Avahi daemon config outside the managed `allow-interfaces` value; the exact prior administrator value is restored
+- `edge-dashboard` user account (unless `--purge`)
+
+Idempotent: safe to re-run; missing paths are skipped without error.
+
+```bash
+sudo bash uninstall.sh        # Remove service + dashboard state, keep config
+sudo bash uninstall.sh --purge  # Also remove config/secrets
+```
+
+---
+
 ## Binary & Runtime Metrics
 
 | Metric | Target | Actual |
 |--------|--------|--------|
-| Binary size | < 15 MB | 6.4 MB |
-| RSS (5 min) | < 50 MB | ~1 MB |
+| Binary size | < 15 MB | 7,147,704 bytes on Loki |
+| RSS (observed) | < 50 MB | approximately 13 MiB on Loki |
 | Build time | < 60s | ~15s |
 | Test suite | < 30s | ~8s |
 
@@ -487,7 +520,7 @@ These gates require a **physical Loki node** (Alpine x86_64 with OpenRC, AdGuard
 ├── config.fixture.yaml         # Development fixture config
 ├── config.ci.yaml              # CI acceptance config
 ├── edge-dashboard.initd        # OpenRC init script
-├── edge-node.service           # Avahi service XML template
+├── install-node.sh             # Commit-pinned one-line installer entry point
 ├── gate.sh                     # Local CI gate runner
 ├── go.mod / go.sum             # Go modules
 └── .github/workflows/ci.yml    # GitHub Actions CI pipeline
@@ -499,10 +532,24 @@ These gates require a **physical Loki node** (Alpine x86_64 with OpenRC, AdGuard
 
 Defined in `.github/workflows/ci.yml`. Two jobs:
 
-1. **build-and-test**: All gates (fmt, vet, race tests, build, size, shellcheck, contract, platform, comprehensive, git diff, Alpine integration)
-2. **acceptance**: Build → start with fixture config → verify API honesty, binary size, idle RSS
+1. **build-and-test**: Hosted gates (fmt, vet, race tests, build, size, shell syntax, shellcheck, contract, platform, comprehensive platform, and git diff)
+   - The workflow explicitly reports that privileged Alpine integration is unavailable on GitHub-hosted runners.
+   - Physical Alpine/OpenRC, nftables, Avahi, and reboot acceptance is performed on Loki.
+2. **acceptance**: Build → start with fixture config → verify API honesty (`timestamp`, `router.detected_ip`, `router.reachable`), binary size, idle RSS
 
 Both must pass for merge.
+
+### Test Suites
+
+- Go tests cover API behavior, configuration, discovery, collectors, and SSRF boundaries.
+- Shell suites cover provisioning contracts, OpenRC behavior, hardening, Avahi confinement, canonical nftables persistence, and uninstall ownership.
+- JavaScript tests cover rendering, strict CSP compatibility, and malicious payload handling.
+- Physical Loki acceptance remains a separate gate because hosted CI cannot reproduce its OpenRC, nftables, Avahi, AdGuard, and NetBird environment.
+
+**Environment Limitations Reported Explicitly**:
+- Alpine integration test requires privileged Docker container (not available in standard GitHub Actions)
+- XSS regression tests require browser automation (Playwright) not available in standard CI
+- Physical Loki hardware validation is not automated in CI
 
 ---
 

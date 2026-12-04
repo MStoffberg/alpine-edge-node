@@ -21,7 +21,7 @@ type SafeClient struct {
 	maxBodySize     int64
 	resolver        *net.Resolver
 	customLookupIP  func(context.Context, string) ([]net.IP, error)
-	allowPrivateIPs bool // for testing only - allows private/loopback IPs
+	allowPrivateIPs bool // allows explicitly allowlisted private/loopback targets
 }
 
 // Options for configuring SafeClient
@@ -77,8 +77,9 @@ func WithLookupIP(fn func(context.Context, string) ([]net.IP, error)) Option {
 	}
 }
 
-// WithAllowPrivateIPs allows private and loopback IPs for testing purposes.
-// WARNING: This weakens SSRF protection and should only be used in tests.
+// WithAllowPrivateIPs allows private and loopback IPs, but only when the exact
+// destination host is also present in the SafeClient allowlist. Unspecified,
+// multicast, link-local, and documentation ranges remain blocked.
 func WithAllowPrivateIPs() Option {
 	return func(c *SafeClient) {
 		c.allowPrivateIPs = true
@@ -239,33 +240,23 @@ func (c *SafeClient) resolveHost(ctx context.Context, hostname string) ([]net.IP
 
 // validateIP checks if an IP address is in a prohibited range.
 // Returns error if IP is loopback, link-local, multicast, unspecified, or private (RFC 1918 / RFC 4193).
-// If allowPrivate is true, private and loopback IPs are allowed (for testing).
+// If allowPrivate is true, private and loopback IPs are allowed for exact
+// allowlisted service targets.
 func validateIP(ip net.IP, allowPrivate bool) error {
-	if !allowPrivate {
-		// Check for loopback (127.0.0.0/8, ::1/128)
-		if ip.IsLoopback() {
-			return errors.New("loopback address not allowed")
-		}
-
-		// Check for unspecified (0.0.0.0, ::)
-		if ip.IsUnspecified() {
-			return errors.New("unspecified address not allowed")
-		}
-
-		// Check for multicast (224.0.0.0/4, ff00::/8)
-		if ip.IsMulticast() {
-			return errors.New("multicast address not allowed")
-		}
-
-		// Check for link-local (169.254.0.0/16, fe80::/10)
-		if ip.IsLinkLocalUnicast() {
-			return errors.New("link-local address not allowed")
-		}
-
-		// Check for private ranges (RFC 1918 for IPv4, RFC 4193 for IPv6)
-		if isPrivateIP(ip) {
-			return errors.New("private address not allowed")
-		}
+	if ip.IsUnspecified() {
+		return errors.New("unspecified address not allowed")
+	}
+	if ip.IsMulticast() {
+		return errors.New("multicast address not allowed")
+	}
+	if ip.IsLinkLocalUnicast() {
+		return errors.New("link-local address not allowed")
+	}
+	if !allowPrivate && ip.IsLoopback() {
+		return errors.New("loopback address not allowed")
+	}
+	if !allowPrivate && isPrivateIP(ip) {
+		return errors.New("private address not allowed")
 	}
 
 	// Check for documentation/reserved ranges (always blocked)

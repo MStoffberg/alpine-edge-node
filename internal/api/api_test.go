@@ -145,8 +145,8 @@ func TestAPI_ConfigEndpoint(t *testing.T) {
 		t.Errorf("Failed to unmarshal config response: %v", err)
 	}
 
-	if resp.Dashboard.Port != 8080 {
-		t.Errorf("Dashboard port = %d, want 8080", resp.Dashboard.Port)
+	if resp.Dashboard.Port != 80 {
+		t.Errorf("Dashboard port = %d, want 80", resp.Dashboard.Port)
 	}
 }
 
@@ -380,282 +380,55 @@ func setupTestMux() http.Handler {
 	return corsMiddleware(methodRestrictionMiddleware(mux))
 }
 
-// TestAdGuardRewritesAPI tests the DNS rewrite API endpoints with a fake AdGuard server
+// TestAdGuardRewritesAPI verifies the dashboard's DNS-rewrite view is read-only.
 func TestAdGuardRewritesAPI(t *testing.T) {
-	// Create a fake AdGuard server that mimics the /control/dns_rewrites API
-	rewrites := []map[string]string{} // Empty slice, not nil
+	rewrites := []map[string]string{{"domain": "loki.local", "answer": "192.168.101.143"}}
 	adguard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/control/dns_rewrites" {
-			http.NotFound(w, r)
+		if r.URL.Path != "/control/dns_rewrites" || r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		switch r.Method {
-		case "GET":
-			json.NewEncoder(w).Encode(rewrites)
-		case "POST":
-			var newRewrites []map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&newRewrites); err != nil {
-				http.Error(w, "Invalid JSON", http.StatusBadRequest)
-				return
-			}
-			rewrites = newRewrites
-			w.WriteHeader(http.StatusOK)
-		default:
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		}
+		_ = json.NewEncoder(w).Encode(rewrites)
 	}))
 	defer adguard.Close()
 
-	// Create test config with AdGuard pointing to fake server
 	cfg := config.DefaultConfig()
 	cfg.AdGuard.AdminURL = adguard.URL
-	cfg.Dashboard.Bind = "127.0.0.1"
-	cfg.Dashboard.Port = 8080
-
 	s := NewServer(ServerConfig{
 		Config:           cfg,
 		SystemCollector:  collectors.NewSystemCollector(),
 		NetBirdCollector: collectors.NewNetBirdCollector(cfg.NetBird.UseCLI),
 		AdGuardCollector: collectors.NewAdGuardCollector(cfg.AdGuard.AdminURL, cfg.AdGuard.Password),
-		RouterCollector: collectors.NewRouterCollector(collectors.RouterConfig{
-			IP:                 cfg.Router.IP,
-			AutoDetect:         cfg.Router.AutoDetect,
-			Override:           cfg.Router.Override,
-			MonitorMethod:      cfg.Router.MonitorMethod,
-			DetectionInterval:  time.Duration(cfg.Router.DetectionInterval) * time.Second,
-			PingInterval:       10,
-			AvailabilityWindow: 24 * time.Hour,
-		}),
-		HestoriaCollector: collectors.NewHestoriaCollector(cfg.Hestoria.APIURL),
-		WebAssets:         mustLoadWebAssets(),
-		AllowPrivateIPs:   true, // Allow private IPs for test AdGuard server
+		RouterCollector:  collectors.NewRouterCollector(collectors.RouterConfig{AutoDetect: true, MonitorMethod: "icmp"}),
+		WebAssets:        mustLoadWebAssets(),
+		AllowPrivateIPs:  true,
 	})
 	router := s.Router()
 
-	t.Run("GET returns empty list initially", func(t *testing.T) {
-		req, _ := http.NewRequest("GET", "/api/v1/adguard/rewrites", nil)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/adguard/rewrites", nil)
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET returned %d, want 200", rr.Code)
+	}
+	var response map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode GET response: %v", err)
+	}
+	if got := len(response["rewrites"].([]any)); got != 1 {
+		t.Fatalf("GET returned %d rewrites, want 1", got)
+	}
 
-		if rr.Code != http.StatusOK {
-			t.Errorf("GET /rewrites returned %d, want 200", rr.Code)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to unmarshal: %v", err)
-		}
-		rewritesList, ok := resp["rewrites"].([]any)
-		if !ok {
-			t.Fatalf("rewrites field missing or wrong type, got %T", resp["rewrites"])
-		}
-		if len(rewritesList) != 0 {
-			t.Errorf("Expected empty rewrites list, got %v", rewritesList)
-		}
-	})
-
-	t.Run("POST adds a new rewrite", func(t *testing.T) {
-		body := `{"domain": "test.local", "answer": "192.168.1.100"}`
-		req, _ := http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Errorf("POST /rewrites returned %d, want 200", rr.Code)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to unmarshal: %v", err)
-		}
-		if resp["message"] != "Rewrite added/updated successfully" {
-			t.Errorf("Unexpected message: %v", resp["message"])
-		}
-
-		// Verify it was added to fake AdGuard
-		if len(rewrites) != 1 {
-			t.Errorf("Expected 1 rewrite in AdGuard, got %d", len(rewrites))
-		}
-		if rewrites[0]["domain"] != "test.local" || rewrites[0]["answer"] != "192.168.1.100" {
-			t.Errorf("Rewrite mismatch: %v", rewrites[0])
-		}
-	})
-
-	t.Run("POST is idempotent - same domain/answer returns success", func(t *testing.T) {
-		body := `{"domain": "test.local", "answer": "192.168.1.100"}`
-		req, _ := http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Errorf("POST duplicate returned %d, want 200", rr.Code)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to unmarshal: %v", err)
-		}
-		// Should indicate already exists
-		if !strings.Contains(resp["message"].(string), "already exists") {
-			t.Errorf("Expected 'already exists' message, got %v", resp["message"])
-		}
-	})
-
-	t.Run("POST updates existing rewrite with new answer", func(t *testing.T) {
-		body := `{"domain": "test.local", "answer": "192.168.1.101"}`
-		req, _ := http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Errorf("POST update returned %d, want 200", rr.Code)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to unmarshal: %v", err)
-		}
-		if resp["message"] != "Rewrite added/updated successfully" {
-			t.Errorf("Unexpected message: %v", resp["message"])
-		}
-
-		// Verify it was updated in fake AdGuard
-		if len(rewrites) != 1 {
-			t.Errorf("Expected 1 rewrite in AdGuard, got %d", len(rewrites))
-		}
-		if rewrites[0]["answer"] != "192.168.1.101" {
-			t.Errorf("Rewrite not updated: %v", rewrites[0])
-		}
-	})
-
-	t.Run("POST validates required fields", func(t *testing.T) {
-		// Missing domain
-		body := `{"answer": "192.168.1.100"}`
-		req, _ := http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusBadRequest {
-			t.Errorf("POST missing domain returned %d, want 400", rr.Code)
-		}
-
-		// Missing answer
-		body = `{"domain": "test.local"}`
-		req, _ = http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
+	for _, method := range []string{http.MethodPost, http.MethodDelete, http.MethodPut, http.MethodPatch} {
+		req = httptest.NewRequest(method, "/api/v1/adguard/rewrites", strings.NewReader(`{"domain":"x.local","answer":"192.0.2.1"}`))
 		rr = httptest.NewRecorder()
 		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusBadRequest {
-			t.Errorf("POST missing answer returned %d, want 400", rr.Code)
-		}
-
-		// Invalid domain
-		body = `{"domain": "invalid", "answer": "192.168.1.100"}`
-		req, _ = http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rr = httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusBadRequest {
-			t.Errorf("POST invalid domain returned %d, want 400", rr.Code)
-		}
-
-		// Invalid answer (not an IP)
-		body = `{"domain": "test.local", "answer": "not-an-ip"}`
-		req, _ = http.NewRequest("POST", "/api/v1/adguard/rewrites", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rr = httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusBadRequest {
-			t.Errorf("POST invalid answer returned %d, want 400", rr.Code)
-		}
-	})
-
-	t.Run("DELETE removes a rewrite", func(t *testing.T) {
-		// First add a rewrite
-		rewrites = []map[string]string{{"domain": "to-delete.local", "answer": "10.0.0.1"}}
-
-		req, _ := http.NewRequest("DELETE", "/api/v1/adguard/rewrites?domain=to-delete.local", nil)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Errorf("DELETE returned %d, want 200", rr.Code)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to unmarshal: %v", err)
-		}
-		if resp["message"] != "Rewrite deleted successfully" {
-			t.Errorf("Unexpected message: %v", resp["message"])
-		}
-
-		// Verify it was removed from fake AdGuard
-		if len(rewrites) != 0 {
-			t.Errorf("Expected 0 rewrites in AdGuard, got %d", len(rewrites))
-		}
-	})
-
-	t.Run("DELETE returns 404 for non-existent domain", func(t *testing.T) {
-		req, _ := http.NewRequest("DELETE", "/api/v1/adguard/rewrites?domain=nonexistent.local", nil)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusNotFound {
-			t.Errorf("DELETE non-existent returned %d, want 404", rr.Code)
-		}
-	})
-
-	t.Run("DELETE requires domain parameter", func(t *testing.T) {
-		req, _ := http.NewRequest("DELETE", "/api/v1/adguard/rewrites", nil)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusBadRequest {
-			t.Errorf("DELETE missing domain returned %d, want 400", rr.Code)
-		}
-	})
-
-	t.Run("GET after modifications returns updated list", func(t *testing.T) {
-		// Add a couple rewrites via POST
-		rewrites = []map[string]string{
-			{"domain": "a.local", "answer": "1.1.1.1"},
-			{"domain": "b.local", "answer": "2.2.2.2"},
-		}
-
-		req, _ := http.NewRequest("GET", "/api/v1/adguard/rewrites", nil)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Errorf("GET returned %d, want 200", rr.Code)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to unmarshal: %v", err)
-		}
-		rewritesList, ok := resp["rewrites"].([]any)
-		if !ok {
-			t.Fatal("rewrites field missing")
-		}
-		if len(rewritesList) != 2 {
-			t.Errorf("Expected 2 rewrites, got %d", len(rewritesList))
-		}
-	})
-
-	t.Run("Method not allowed for unsupported methods", func(t *testing.T) {
-		req, _ := http.NewRequest("PUT", "/api/v1/adguard/rewrites", nil)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-
 		if rr.Code != http.StatusMethodNotAllowed {
-			t.Errorf("PUT returned %d, want 405", rr.Code)
+			t.Errorf("%s returned %d, want 405", method, rr.Code)
 		}
-		if rr.Header().Get("Allow") != "GET, POST, DELETE, OPTIONS" {
-			t.Errorf("Allow header = %q, want \"GET, POST, DELETE, OPTIONS\"", rr.Header().Get("Allow"))
+		if allow := rr.Header().Get("Allow"); allow != http.MethodGet {
+			t.Errorf("%s Allow header = %q, want GET", method, allow)
 		}
-	})
+	}
 }

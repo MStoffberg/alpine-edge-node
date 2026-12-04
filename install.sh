@@ -14,7 +14,7 @@ Options:
   --install-dir DIR      Binary install directory (default: /usr/local/bin)
   --user USER            Service user (default: edge-dashboard)
   --group GROUP          Service group (default: edge-dashboard)
-  --port PORT            Dashboard port (default: 8080)
+  --port PORT            Dashboard port (default: 80)
   --bind ADDRESS         Bind address (default: 127.0.0.1)
   --hostname NAME        Node hostname (default: edge-node)
   --house-name NAME      House name (default: House 1)
@@ -46,7 +46,7 @@ CONFIG_DIR="/etc/edge-dashboard"
 INSTALL_DIR="/usr/local/bin"
 SERVICE_USER="edge-dashboard"
 SERVICE_GROUP="edge-dashboard"
-PORT=8080
+PORT=80
 BIND="127.0.0.1"
 HOSTNAME="edge-node"
 HOUSE_NAME="House 1"
@@ -132,6 +132,16 @@ update_config_bool() {
     fi
 }
 
+update_config_int() {
+    local key="$1"
+    local value="$2"
+    if [[ $DRY_RUN -eq 1 ]]; then
+        printf '[DRY-RUN] yq -i "%s = %s" %s\n' "$key" "$value" "$CONFIG_FILE"
+    else
+        yq -i "$key = $value" "$CONFIG_FILE"
+    fi
+}
+
 echo "=== Installing edge-dashboard ==="
 
 # 1. Create service user and group
@@ -141,6 +151,19 @@ if [[ $DRY_RUN -eq 1 ]]; then
 else
     addgroup -S "$SERVICE_GROUP" 2>/dev/null || true
     adduser -S -D -H -G "$SERVICE_GROUP" -s /sbin/nologin "$SERVICE_USER" 2>/dev/null || true
+    if grep -q '^netbird:' /etc/group; then
+        addgroup "$SERVICE_USER" netbird 2>/dev/null || true
+    fi
+    service_gid=$(getent group "$SERVICE_GROUP" | cut -d: -f3)
+    ping_low=$(awk '{print $1}' /proc/sys/net/ipv4/ping_group_range)
+    ping_high=$(awk '{print $2}' /proc/sys/net/ipv4/ping_group_range)
+    [[ $ping_low =~ ^[0-9]+$ ]] || ping_low=$service_gid
+    [[ $ping_high =~ ^[0-9]+$ ]] || ping_high=59999
+    ((service_gid < ping_low)) && ping_low=$service_gid
+    install -d -m 0755 /etc/sysctl.d
+    printf 'net.ipv4.ping_group_range = %s %s\n' "$ping_low" "$ping_high" > /etc/sysctl.d/90-edge-dashboard.conf
+    chmod 0644 /etc/sysctl.d/90-edge-dashboard.conf
+    sysctl -w "net.ipv4.ping_group_range=$ping_low $ping_high" >/dev/null
 fi
 
 # 2. Create config directory
@@ -213,9 +236,9 @@ if [[ $ENABLE_DISCOVERY -eq 1 ]]; then
     # Update config.yaml with discovery settings
     update_config '.node.hostname' "$HOSTNAME"
     update_config '.node.house_name' "$HOUSE_NAME"
-    update_config '.dashboard.port' "$PORT"
+    update_config_int '.dashboard.port' "$PORT"
     update_config '.dashboard.bind' "$BIND"
-    update_config '.discovery.enabled' "true"
+    update_config_bool '.discovery.enabled' true
     update_config '.discovery.mdns_hostname' "edge"
     update_config '.discovery.lan_interface' "$LAN_INTERFACE"
     update_config '.discovery.custom_domain' ""
@@ -258,6 +281,13 @@ BINARY_DEST="$INSTALL_DIR/edge-dashboard"
 run cp "$BINARY_PATH" "$BINARY_DEST"
 run chown root:root "$BINARY_DEST"
 run chmod 755 "$BINARY_DEST"
+if ((PORT < 1024)); then
+    command -v setcap >/dev/null || {
+        printf 'setcap is required for privileged port %d (install libcap-setcap).\n' "$PORT" >&2
+        exit 1
+    }
+    run setcap 'cap_net_bind_service=+ep' "$BINARY_DEST"
+fi
 printf 'Installed binary: %s\n' "$BINARY_DEST"
 
 # 6. Install OpenRC init script
@@ -302,19 +332,7 @@ else
 fi
 printf 'Installed logrotate config: %s\n' "$LOGROTATE_FILE"
 
-# 9. Enable and start service
-if [[ $DRY_RUN -eq 0 ]]; then
-    rc-update add edge-dashboard default >/dev/null 2>&1 || true
-    rc-service edge-dashboard start || {
-        printf 'WARNING: Service start failed. Check logs: /var/log/edge-dashboard/\n' >&2
-    }
-    printf 'Service enabled and started\n'
-else
-    printf '[DRY-RUN] rc-update add edge-dashboard default\n'
-    printf '[DRY-RUN] rc-service edge-dashboard start\n'
-fi
-
-# 10. Optional: Enable discovery (Avahi service + confinement)
+# 9. Optional: Enable discovery (Avahi service + confinement)
 if [[ $ENABLE_DISCOVERY -eq 1 ]]; then
     if [[ -f "$SCRIPT_DIR/enable-discovery.sh" ]]; then
         DISCOVERY_ARGS=("--enable" "--config-dir" "$CONFIG_DIR")
@@ -325,7 +343,7 @@ if [[ $ENABLE_DISCOVERY -eq 1 ]]; then
     fi
 fi
 
-# 11. Optional: Extend firewall (dashboard TCP + mDNS UDP)
+# 10. Optional: Extend firewall (dashboard TCP + mDNS UDP)
 if [[ $ENABLE_FIREWALL -eq 1 ]]; then
     if [[ -f "$SCRIPT_DIR/enable-firewall-dashboard.sh" ]]; then
         FIREWALL_ARGS=("--enable" "--config-dir" "$CONFIG_DIR")
@@ -337,13 +355,33 @@ if [[ $ENABLE_FIREWALL -eq 1 ]]; then
     fi
 fi
 
+# 11. Enable and start only after firewall/discovery converge.
+if [[ $DRY_RUN -eq 0 ]]; then
+    rc-update add edge-dashboard default >/dev/null
+    rc-service edge-dashboard restart
+    rc-service edge-dashboard status >/dev/null
+    printf 'Service enabled and started\n'
+else
+    printf '[DRY-RUN] rc-update add edge-dashboard default\n'
+    printf '[DRY-RUN] rc-service edge-dashboard restart\n'
+    printf '[DRY-RUN] rc-service edge-dashboard status\n'
+fi
+
 printf '\n=== Installation complete ===\n'
 printf 'Config:     %s\n' "$CONFIG_FILE"
 printf 'Secrets:    %s (edit and set permissions)\n' "$SECRETS_FILE"
 printf 'Binary:     %s\n' "$BINARY_DEST"
 printf 'Service:    edge-dashboard (OpenRC)\n'
 printf 'Logs:       /var/log/edge-dashboard/\n'
-printf 'Dashboard:  http://%s:%d/\n' "$BIND" "$PORT"
+if ((PORT == 80)); then
+    printf 'Dashboard:  http://%s/\n' "$BIND"
+else
+    printf 'Dashboard:  http://%s:%d/\n' "$BIND" "$PORT"
+fi
 if [[ $ENABLE_DISCOVERY -eq 1 ]]; then
-    printf 'mDNS:       %s.local\n' "$HOSTNAME"
+    if ((PORT == 80)); then
+        printf 'mDNS:       http://%s.local/\n' "$HOSTNAME"
+    else
+        printf 'mDNS:       http://%s.local:%d/\n' "$HOSTNAME" "$PORT"
+    fi
 fi
