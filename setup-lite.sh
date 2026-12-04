@@ -16,7 +16,13 @@ apk add --no-cache curl ca-certificates jq iproute2 openssh doas nftables libcap
 LAN_IF=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
 LAN_IP=$(ip -4 -o addr show dev "$LAN_IF" scope global | awk 'NR==1{split($4,a,"/");print a[1]}')
 [[ -n "$LAN_IP" ]] || fail 'No LAN IPv4 address.'
-HOSTNAME_SET=$(ask 'Node hostname' "$(hostname)")
+HOSTNAME_SET=$(ask 'Node hostname (used for .local and system name)' "$(hostname)")
+HOSTNAME_SET="${HOSTNAME_SET%.local}"
+prior_alias=''
+if [[ -s /etc/edge-lite/dashboard.json ]]; then prior_alias=$(jq -r '.localHost // empty' /etc/edge-lite/dashboard.json); fi
+LOCAL_HOST=$(ask 'Family dashboard hostname (name or name.local)' "${prior_alias:-$HOSTNAME_SET}")
+LOCAL_HOST="${LOCAL_HOST%.local}"
+[[ "$LOCAL_HOST" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Use a single lowercase hostname, such as aqilah or aqilah.local.'
 HOUSE_NAME=$(ask 'House display name' 'Aqilahs House')
 ADMIN_USER=$(ask 'Existing SSH administrator' 'keiki')
 [[ "$HOSTNAME_SET" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Invalid hostname.'
@@ -62,6 +68,139 @@ fi
 rc-update add sshd default
 rc-service sshd status >/dev/null 2>&1 || rc-service sshd start
 
+# Install the staged hardening helper before applying the firewall.
+cat > /usr/local/sbin/edge-harden <<'EDGE_HARDEN'
+#!/bin/sh
+# Staged hardening: keep the existing session and verify a second OpenSSH login.
+set -eu
+umask 077
+[ "$(id -u)" = 0 ] || { echo 'Run as root.' >&2; exit 1; }
+state=/etc/edge-lite
+pending="$state/hardening-pending"
+confirmed="$state/hardened"
+backup="$state/sshd_config.before-hardening"
+config=/etc/ssh/sshd_config
+live=/run/edge-hardening-active
+guard=edge_admin_guard
+remove_guard(){
+  if nft list table inet "$guard" >/dev/null 2>&1; then nft delete table inet "$guard"; fi
+}
+apply_guard(){
+  if [ ! -e "$confirmed" ] && [ ! -e "$pending" ]; then remove_guard; return; fi
+  port=3000
+  if [ -s "$state/dashboard.json" ]; then
+    port=$(jq -r '.adguardApi | split(":") | last' "$state/dashboard.json")
+  fi
+  case "$port" in ''|*[!0-9]*) echo 'Invalid AdGuard admin port.' >&2; return 1;; esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  ports="22, 80, 3000"
+  adminports="22, 3000"
+  case "$port" in 22|80|3000) ;; *) ports="$ports, $port"; adminports="$adminports, $port";; esac
+  [ "$port" != 80 ] || { echo 'AdGuard admin must not share the public family dashboard port 80.' >&2; return 1; }
+  tmp=$(mktemp /run/edge-guard.XXXXXX)
+  if nft list table inet "$guard" >/dev/null 2>&1; then echo "delete table inet $guard" > "$tmp"; fi
+  cat >> "$tmp" <<RULES
+table inet $guard {
+ chain input {
+  type filter hook input priority 10; policy accept;
+  iifname "lo" accept
+  ct state invalid drop
+  ct state established,related accept
+  iifname "wt0" tcp dport { $ports } accept
+  iifname "wt0" ip protocol icmp accept
+  iifname "wt0" meta l4proto ipv6-icmp accept
+  iifname "wt0" drop
+  iifname != "wt0" tcp dport { $adminports } drop
+ }
+}
+RULES
+  if nft -c -f "$tmp" && nft -f "$tmp"; then rm -f "$tmp"; else rm -f "$tmp"; return 1; fi
+}
+reload_ssh(){
+  /usr/sbin/sshd -t && { rc-service sshd reload || rc-service sshd restart; }
+}
+rollback(){
+  # Atomic claim prevents a simultaneous confirmation and timed rollback.
+  if ! mv "$pending" "$state/hardening-rolling-back" 2>/dev/null; then return 0; fi
+  cp -p "$backup" "$config"
+  rm -f "$confirmed" "$live"
+  remove_guard
+  reload_ssh
+  rm -f "$state/hardening-rolling-back"
+  logger -t edge-harden 'Hardening rolled back'
+  echo 'Previous SSH and firewall access restored.'
+}
+case "${1:-}" in
+  apply)
+    # Reboot during an unconfirmed change restores the previous SSH settings.
+    if [ -e "$pending" ] && [ ! -e "$live" ]; then rollback; fi
+    apply_guard
+    ;;
+  start)
+    [ ! -e "$confirmed" ] || { echo 'Already hardened.'; apply_guard; exit 0; }
+    [ ! -e "$pending" ] && [ ! -e "$state/hardening-rolling-back" ] || { echo 'An earlier attempt is pending. Use rollback first.'; exit 1; }
+    user="${2:-keiki}"
+    id "$user" >/dev/null 2>&1 && [ "$user" != root ] || { echo 'Specify an existing non-root administrator.'; exit 1; }
+    home=$(awk -F: -v u="$user" '$1==u{print $6}' /etc/passwd)
+    [ -s "$home/.ssh/authorized_keys" ] || { echo 'No administrator authorized_keys; configure a key first.'; exit 1; }
+    ip link show wt0 >/dev/null 2>&1 || { echo 'NetBird interface is not up.'; exit 1; }
+    netbird status --json | jq -e '.management.connected == true' >/dev/null || { echo 'NetBird management not connected.'; exit 1; }
+    echo "Before proceeding, test OpenSSH from a separate NetBird-connected computer: ssh -o PreferredAuthentications=publickey -o PasswordAuthentication=no $user@NETBIRD_IP"
+    echo 'Keep your current session open. You have 5 minutes to confirm from a fresh key-based SSH session. Do not reboot while testing.'
+    printf 'Type HARDEN after testing: '
+    read -r answer
+    [ "$answer" = HARDEN ] || exit 0
+    # Reject custom Match sections rather than silently ignoring their overrides.
+    if grep -Eiq '^[[:space:]]*Match[[:space:]]' "$config" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+      echo 'Custom SSH Match rules found; review manually before hardening.' >&2; exit 1
+    fi
+    cp -p "$config" "$backup"
+    candidate=$(mktemp /etc/ssh/edge-sshd.XXXXXX)
+    {
+      printf '%s\n' '# Edge Lite managed hardening' 'PermitRootLogin no' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' 'AuthenticationMethods publickey' 'PermitEmptyPasswords no' 'MaxAuthTries 3'
+      cat "$config"
+    } > "$candidate"
+    if ! /usr/sbin/sshd -t -f "$candidate"; then rm -f "$candidate"; exit 1; fi
+    effective=$(/usr/sbin/sshd -T -f "$candidate")
+    for rule in 'permitrootlogin no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'authenticationmethods publickey'; do
+      if ! printf '%s\n' "$effective" | grep -Fxq "$rule"; then rm -f "$candidate"; echo "Effective SSH setting mismatch: $rule" >&2; exit 1; fi
+    done
+    chmod 600 "$candidate"
+    touch "$pending" "$live"
+    # Arm the independent rollback before changing access.
+    nohup /bin/sh -c 'sleep 300; /usr/local/sbin/edge-harden rollback' </dev/null >> /var/log/edge-harden.log 2>&1 &
+    if ! mv "$candidate" "$config" || ! reload_ssh || ! apply_guard; then rollback; exit 1; fi
+    echo 'Temporary hardened policy active.'
+    echo 'Open a NEW NetBird OpenSSH session using your public key, then run:'
+    echo '  doas /usr/local/sbin/edge-harden confirm'
+    echo 'If it fails, leave the existing session open and wait for rollback, or run edge-harden rollback.'
+    ;;
+  confirm)
+    [ -e "$pending" ] || { echo 'No pending hardening.'; exit 1; }
+    echo 'Confirm only from a newly tested OpenSSH public-key session over NetBird.'
+    printf 'Type CONFIRM: '
+    read -r answer
+    [ "$answer" = CONFIRM ] || exit 0
+    mv "$pending" "$confirmed"
+    rm -f "$live"
+    apply_guard
+    echo 'Hardening is now persistent.'
+    ;;
+  rollback) rollback ;;
+  disable)
+    if [ -e "$pending" ]; then rollback; exit; fi
+    [ -e "$confirmed" ] || exit 0
+    cp -p "$backup" "$config"
+    rm -f "$confirmed" "$live"
+    remove_guard
+    reload_ssh
+    echo 'Hardening disabled.'
+    ;;
+  *) echo 'Usage: edge-harden start [admin-user] | confirm | rollback | disable | apply'; exit 2 ;;
+esac
+EDGE_HARDEN
+chmod 755 /usr/local/sbin/edge-harden
+
 # Firewall rebuilt from the current LAN on every boot, no fixed address.
 cat > /usr/local/sbin/edge-lite-firewall <<'FIREWALL'
 #!/bin/sh
@@ -94,6 +233,7 @@ table inet edge_input {
 RULES
 nft -c -f "$tmp"
 nft -f "$tmp"
+/usr/local/sbin/edge-harden apply
 FIREWALL
 chmod 755 /usr/local/sbin/edge-lite-firewall
 cat > /etc/init.d/edge-firewall <<'SERVICE'
@@ -101,7 +241,7 @@ cat > /etc/init.d/edge-firewall <<'SERVICE'
 description="Edge node LAN/VPN host firewall"
 depend(){ need net; before netbird edge-lite-web; }
 start(){ ebegin "Applying edge firewall"; /usr/local/sbin/edge-lite-firewall; eend $?; }
-stop(){ ebegin "Removing edge firewall"; nft delete table inet edge_input 2>/dev/null || true; eend 0; }
+stop(){ ebegin "Removing edge firewall"; nft delete table inet edge_input 2>/dev/null || true; nft delete table inet edge_admin_guard 2>/dev/null || true; eend 0; }
 SERVICE
 chmod 755 /etc/init.d/edge-firewall
 /usr/local/sbin/edge-lite-firewall
@@ -441,7 +581,7 @@ if ! curl -fsS --max-time 5 -K "$WORK/adguard-curl.conf" "$AG_URL/control/stats"
   info 'AdGuard stats authentication failed; dashboard will show unavailable. Rerun to correct credentials before configuring sync.'
 fi
 rm -f "$WORK/adguard-curl.conf"
-jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg api "$AG_URL" '{house:$house,host:$host,homeUrl:$home,nvrUrl:$nvr,adguardApi:$api}' > "$cfg"
+jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg localHost "$LOCAL_HOST" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg api "$AG_URL" '{house:$house,host:$host,localHost:$localHost,homeUrl:$home,nvrUrl:$nvr,adguardApi:$api}' > "$cfg"
 chmod 600 "$cfg"
 
 # A static dashboard and a small collector: no application framework.
@@ -585,14 +725,15 @@ else
   sed -i "/^\[server\]/a allow-interfaces=$LAN_IF" /etc/avahi/avahi-daemon.conf
 fi
 if grep -q '^[#[:space:]]*host-name=' /etc/avahi/avahi-daemon.conf; then
-  sed -i "s/^[#[:space:]]*host-name=.*/host-name=$HOSTNAME_SET/" /etc/avahi/avahi-daemon.conf
+  sed -i "s/^[#[:space:]]*host-name=.*/host-name=$LOCAL_HOST/" /etc/avahi/avahi-daemon.conf
 else
-  sed -i "/^\[server\]/a host-name=$HOSTNAME_SET" /etc/avahi/avahi-daemon.conf
+  sed -i "/^\[server\]/a host-name=$LOCAL_HOST" /etc/avahi/avahi-daemon.conf
 fi
 rc-update add avahi-daemon default
 rc-service avahi-daemon restart
 curl -fsS --max-time 5 "http://$LAN_IP/" >/dev/null || fail 'Dashboard HTTP check failed.'
-printf '\nReady: http://%s.local/ or http://%s/\nSSH: ssh %s@%s.local\nBackups: %s\n' "$HOSTNAME_SET" "$LAN_IP" "$ADMIN_USER" "$HOSTNAME_SET" "$BACKUP"
+printf '\nReady: http://%s.local/ or http://%s/\nSSH: ssh %s@%s.local\nBackups: %s\n' "$LOCAL_HOST" "$LAN_IP" "$ADMIN_USER" "$LOCAL_HOST" "$BACKUP"
+printf 'After testing OpenSSH through NetBird, run: /usr/local/sbin/edge-harden start %s\n' "$ADMIN_USER"
 printf 'Reserve an IP on the destination router, reboot after moving, test DNS, and only then change DHCP DNS. NetBird access policies are configured in the management console.\n'
 # Low-frequency restart checks, with no reboot loops or package upgrades.
 cat > /etc/periodic/15min/edge-lite-health <<'HEALTH'
