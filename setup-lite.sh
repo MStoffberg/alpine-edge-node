@@ -55,10 +55,19 @@ iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){pr
 subnet=$(ip -4 route show dev "$iface" scope link | awk '$1 ~ /^[0-9.]+\/[0-9]+$/ {print $1;exit}')
 case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
 case "$subnet" in *[!0-9./]*|'') exit 1;; esac
-lan_ports="53, 80"
+lan_ports="53, 80, 3000"
 # Preserve existing OpenSSH access until the owner has tested NetBird SSH.
 if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
   lan_ports="22, 53, 80, 3000"
+fi
+if [ -s /etc/edge-lite/dashboard.json ]; then
+  admin_port=$(jq -r '.adguardApi // "" | split(":") | last' /etc/edge-lite/dashboard.json)
+  case "$admin_port" in
+    ''|*[!0-9]*|22|53|80|3000) ;;
+    *) if [ "$admin_port" -ge 1 ] && [ "$admin_port" -le 65535 ]; then
+         lan_ports="$lan_ports, $admin_port"
+       fi ;;
+  esac
 fi
 tmp=$(mktemp /run/edge-lite-nft.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
@@ -605,7 +614,7 @@ async function refresh(){try{
  set('house',s.house||'Welcome home');document.title=(s.house||'Home')+' · Home network';set('updated','Last updated '+new Date(s.timestamp).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}));online(true,'Online');
  link('home',s.homeUrl);link('camera',s.nvrUrl);
  const ag=new URL(location.href);ag.port=s.adguardPort;ag.pathname='/';ag.search='';ag.hash='';
- link('adguard',!s.hardened||isVPN?ag.href:null);
+ link('adguard',ag.href);
  link('routerLink',/^(\d{1,3}\.){3}\d{1,3}$/.test(s.routerIP||'')?'http://'+s.routerIP+'/':null);
  link('netbirdLink','https://app.netbird.io/');
  el('noLinks').hidden=Array.from(document.querySelectorAll('.shortcut')).some(a=>!a.hidden);
@@ -713,7 +722,7 @@ printf '%s\n' "$status" | grep -Eiq '^[[:space:]]*SSH Server:[[:space:]]*Enabled
 ip link show wt0 >/dev/null
 echo 'Keep your existing session and physical console available.'
 echo 'First verify netbird ssh USER@NETBIRD_IP and doas id from your Windows PC.'
-echo 'This disables OpenSSH and LAN administration, but leaves NetBird running.'
+echo 'This disables OpenSSH and LAN SSH, keeps LAN AdGuard administration available, and leaves NetBird running.'
 printf 'Type NETBIRD after testing: '
 read -r answer </dev/tty
 [ "$answer" = NETBIRD ] || { echo 'Cancelled; no changes made.'; exit 1; }
@@ -742,10 +751,19 @@ iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){pr
 subnet=$(ip -4 route show dev "$iface" scope link | awk '$1 ~ /^[0-9.]+\/[0-9]+$/ {print $1;exit}')
 case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
 case "$subnet" in *[!0-9./]*|'') exit 1;; esac
-lan_ports="53, 80"
+lan_ports="53, 80, 3000"
 # Preserve existing OpenSSH access until the owner has tested NetBird SSH.
 if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
   lan_ports="22, 53, 80, 3000"
+fi
+if [ -s /etc/edge-lite/dashboard.json ]; then
+  admin_port=$(jq -r '.adguardApi // "" | split(":") | last' /etc/edge-lite/dashboard.json)
+  case "$admin_port" in
+    ''|*[!0-9]*|22|53|80|3000) ;;
+    *) if [ "$admin_port" -ge 1 ] && [ "$admin_port" -le 65535 ]; then
+         lan_ports="$lan_ports, $admin_port"
+       fi ;;
+  esac
 fi
 tmp=$(mktemp /run/edge-lite-nft.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
