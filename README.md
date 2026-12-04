@@ -1,12 +1,32 @@
 # Alpine Edge Node
 
+## Quick start — Edge Lite (recommended)
+
+Native Alpine/OpenRC household node with a lightweight family dashboard, AdGuard Home, interactive NetBird enrollment, optional one-way AdGuard sync, SSH and local `.local` discovery.
+
+Run this single command as root on x86_64 Alpine, from an interactive terminal:
+
+```sh
+apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
+```
+
+Enter the hostname, house name, existing administrator, optional SSH public key URL, NetBird setup key, family portal and local NVR links. The dashboard is served at `http://<hostname>.local/`. Keep an existing SSH session open and console access available. Back up important data before migration. No Go build or release commit hash is required for Edge Lite.
+
+See [Edge Lite setup and recovery](EDGE-LITE.md). The installer has not yet been validated on physical hardware; the one-line command checks shell syntax before execution.
+
+---
+
+## Legacy Go dashboard and installer
+
+The remaining documentation describes the original commit-pinned Go implementation, retained for existing nodes and development. The two dashboard installers are alternatives, not intended to run concurrently.
+
 An idempotent Alpine/OpenRC edge-node platform for the three-house CCTV network. It installs and preserves AdGuard Home, NetBird, SSH access, an isolated nftables policy, Avahi discovery, and a lightweight embedded Go dashboard.
 
 **Read-only by design** — the dashboard never writes to managed services. All state is collected via read-only APIs and local system calls.
 
 ---
 
-## Quick Start
+## Legacy quick start
 
 ### Build the Binary
 
