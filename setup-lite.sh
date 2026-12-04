@@ -280,7 +280,7 @@ if [ ! -s /etc/adguardhome/AdGuardHome.yaml ]; then
   fi
   cleanup_adguard_bootstrap
   trap 'rm -rf "$WORK"' EXIT
-  info "AdGuard admin password stored at $adguard_secret_file (root-only); move it to your vault, then delete it."
+  if [[ -s "$adguard_secret_file" ]]; then info "AdGuard admin password stored at $adguard_secret_file (root-only); move it to your vault."; fi
 fi
 
 chown -R adguard:adguard /etc/adguardhome /var/lib/adguard
@@ -346,19 +346,22 @@ cfg=/etc/edge-lite/dashboard.json
 prior(){ if [[ -s "$cfg" ]]; then jq -r "$1 // empty" "$cfg"; fi; }
 HOME_URL=$(ask 'Homelab Home URL (https://...)' "$(prior '.homeUrl')")
 NVR_URL=$(ask 'Local camera/NVR URL (http://...)' "$(prior '.nvrUrl')")
-AG_URL=$(ask 'Local AdGuard admin API URL' "$(prior '.adguardApi')")
+default_api=$(prior '.adguardApi')
+AG_URL=$(ask 'Local AdGuard admin API URL' "${default_api:-http://127.0.0.1:3000}")
 AG_URL="${AG_URL:-http://127.0.0.1:3000}"
 # The API is local only; use loopback even when the machine moves.
 [[ "$AG_URL" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || fail 'AdGuard API URL must use http://127.0.0.1:PORT.'
 for url in "$HOME_URL" "$NVR_URL"; do
   [[ -z "$url" || "$url" =~ ^https?://[^[:space:]]+$ ]] || fail 'Link must be an HTTP(S) URL.'
 done
-AG_USER=$(ask 'Local AdGuard username' 'admin')
+default_ag_user=admin
+if [[ -s /etc/edge-lite/adguard-auth.json ]]; then default_ag_user=$(jq -r '.username // "admin"' /etc/edge-lite/adguard-auth.json); fi
+AG_USER=$(ask 'Local AdGuard username' "$default_ag_user")
 AG_PASS=''
-if [[ -s /root/edge-node-secrets/adguard-bootstrap-password ]]; then
-  AG_PASS=$(cat /root/edge-node-secrets/adguard-bootstrap-password)
-elif [[ -s /etc/edge-lite/adguard-auth.json ]]; then
+if [[ -s /etc/edge-lite/adguard-auth.json ]]; then
   AG_PASS=$(jq -r '.password // empty' /etc/edge-lite/adguard-auth.json)
+elif [[ -s /root/edge-node-secrets/adguard-bootstrap-password ]]; then
+  AG_PASS=$(cat /root/edge-node-secrets/adguard-bootstrap-password)
 fi
 if [[ -z "$AG_PASS" ]] || [[ $(ask 'Replace saved AdGuard password? (yes/no)' 'no') == yes ]]; then
   AG_PASS=$(secret 'Local AdGuard password')
@@ -367,51 +370,13 @@ export AG_USER AG_PASS
 jq -n '{username:env.AG_USER,password:env.AG_PASS}' > /etc/edge-lite/adguard-auth.json
 unset AG_PASS AG_USER
 chmod 600 /etc/edge-lite/adguard-auth.json
+jq -r '(.username+":"+.password)|"user = "+@json' /etc/edge-lite/adguard-auth.json > "$WORK/adguard-curl.conf"
+if ! curl -fsS --max-time 5 -K "$WORK/adguard-curl.conf" "$AG_URL/control/stats" | jq -e 'type=="object" and has("num_dns_queries")' >/dev/null; then
+  info 'AdGuard stats authentication failed; dashboard will show unavailable. Rerun to correct credentials before configuring sync.'
+fi
+rm -f "$WORK/adguard-curl.conf"
 jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg api "$AG_URL" '{house:$house,host:$host,homeUrl:$home,nvrUrl:$nvr,adguardApi:$api}' > "$cfg"
 chmod 600 "$cfg"
-
-# Optional local pull sync. Only filtering policy by default; never clone DHCP.
-if [[ $(ask 'Configure AdGuard pull-sync from House 3 over NetBird? (yes/no)' 'no') == yes ]]; then
-  origin=$(ask 'Main AdGuard URL using its NetBird IPv4 (http://100.x.x.x:3000)' '')
-  [[ "$origin" =~ ^https?://(100\.([0-9]+)\.[0-9]+\.[0-9]+):[0-9]+$ ]] || fail 'Use a direct NetBird IPv4 and port.'
-  second="${BASH_REMATCH[2]}"
-  ((10#$second >= 64 && 10#$second <= 127)) || fail 'Not a NetBird CGNAT IP.'
-  origin_ip="${BASH_REMATCH[1]}"
-  ip route get "$origin_ip" | grep -q 'dev wt0' || fail 'Origin not reachable through wt0. Finish NetBird access first, then rerun setup.'
-  origin_user=$(ask 'Main AdGuard username' 'admin')
-  origin_pass=$(secret 'Main AdGuard password')
-  [[ -n "$origin_pass" ]] || fail 'Missing main AdGuard password.'
-  if ! command -v adguardhome-sync >/dev/null; then
-    curl -fsSL --retry 2 --max-time 120 https://github.com/bakito/adguardhome-sync/releases/download/v0.10.2/adguardhome-sync_0.10.2_linux_amd64.tar.gz -o "$WORK/sync.tgz"
-    printf '%s  %s\n' '60dc3a56e480421168d5058559a4dea0c1e6a70e41a008e17c4ea6b2f971e863' "$WORK/sync.tgz" | sha256sum -c -
-    mkdir "$WORK/sync"
-    tar -xzf "$WORK/sync.tgz" -C "$WORK/sync"
-    sync_bin=$(find "$WORK/sync" -type f -name adguardhome-sync -print -quit)
-    [[ -n "$sync_bin" ]] || fail 'Sync binary not found.'
-    install -m 755 "$sync_bin" /usr/local/bin/adguardhome-sync
-  fi
-  export origin_pass origin_user origin AG_URL
-  jq -n --slurpfile local /etc/edge-lite/adguard-auth.json '{
-    cron:"*/15 * * * *",runOnStart:true,continueOnError:true,api:{port:0},
-    origin:{url:env.origin,username:env.origin_user,password:env.origin_pass},
-    replica:{url:env.AG_URL,username:$local[0].username,password:$local[0].password,autoSetup:false},
-    features:{dns:{accessLists:false,serverConfig:false,rewrites:false},dhcp:{serverConfig:false,staticLeases:false},generalSettings:false,protectionStatus:false,queryLogConfig:false,statsConfig:false,clientSettings:false,services:true,filters:{blacklist:true,whitelist:true,userRules:true},theme:false,tlsConfig:false}
-  }' > /etc/edge-lite/sync.json
-  unset origin_pass origin_user
-  chmod 600 /etc/edge-lite/sync.json
-  cat > /etc/init.d/edge-lite-sync <<'SERVICE'
-#!/sbin/openrc-run
-command="/usr/local/bin/adguardhome-sync"
-command_args="run --config /etc/edge-lite/sync.json"
-supervisor=supervise-daemon
-pidfile="/run/edge-lite-sync.pid"
-respawn_delay=30
-depend(){ need net; after netbird adguardhome; }
-SERVICE
-  chmod 755 /etc/init.d/edge-lite-sync
-  rc-update add edge-lite-sync default
-  rc-service edge-lite-sync restart
-fi
 
 # A static dashboard and a small collector: no application framework.
 install -d -m 755 /var/www/edge-lite
@@ -502,6 +467,7 @@ chmod 644 /var/www/edge-lite/{index.html,style.css,app.js}
 # Dedicated static nginx instance. Never exposes secrets or an admin API.
 cat > /etc/edge-lite/nginx.conf <<'NGINX'
 user nginx;
+daemon off;
 worker_processes 1;
 pid /run/edge-lite-nginx.pid;
 error_log stderr warn;
@@ -527,7 +493,7 @@ NGINX
 cat > /etc/init.d/edge-lite-web <<'SERVICE'
 #!/sbin/openrc-run
 command="/usr/sbin/nginx"
-command_args="-c /etc/edge-lite/nginx.conf -g 'daemon off;'"
+command_args="-c /etc/edge-lite/nginx.conf"
 supervisor=supervise-daemon
 pidfile="/run/edge-lite-web.pid"
 respawn_delay=5
@@ -562,3 +528,72 @@ rc-service avahi-daemon restart
 curl -fsS --max-time 5 "http://$LAN_IP/" >/dev/null || fail 'Dashboard HTTP check failed.'
 printf '\nReady: http://%s.local/ or http://%s/\nSSH: ssh %s@%s.local\nBackups: %s\n' "$HOSTNAME_SET" "$LAN_IP" "$ADMIN_USER" "$HOSTNAME_SET" "$BACKUP"
 printf 'Reserve an IP on the destination router, reboot after moving, test DNS, and only then change DHCP DNS. NetBird access policies are configured in the management console.\n'
+# Low-frequency restart checks, with no reboot loops or package upgrades.
+cat > /etc/periodic/15min/edge-lite-health <<'HEALTH'
+#!/bin/sh
+for service in sshd adguardhome netbird edge-lite-web edge-lite-status avahi-daemon; do
+  rc-service "$service" status >/dev/null 2>&1 || rc-service "$service" start >/dev/null 2>&1 || logger -t edge-lite "Could not restart $service"
+done
+if [ -s /etc/edge-lite/sync.json ]; then
+  rc-service edge-lite-sync status >/dev/null 2>&1 || rc-service edge-lite-sync start >/dev/null 2>&1 || logger -t edge-lite 'Could not restart sync'
+fi
+HEALTH
+chmod 755 /etc/periodic/15min/edge-lite-health
+rc-update add crond default
+rc-service crond status >/dev/null 2>&1 || rc-service crond start
+# Optional local pull sync. Only filtering policy by default; never clone DHCP.
+if [[ $(ask 'Configure AdGuard pull-sync from House 3 over NetBird? (yes/no)' 'no') == yes ]]; then
+  origin=$(ask 'Main AdGuard URL using its NetBird IPv4 (http://100.x.x.x:3000)' '')
+  [[ "$origin" =~ ^https?://(100\.([0-9]+)\.[0-9]+\.[0-9]+):[0-9]+$ ]] || fail 'Use a direct NetBird IPv4 and port.'
+  second="${BASH_REMATCH[2]}"
+  ((10#$second >= 64 && 10#$second <= 127)) || fail 'Not a NetBird CGNAT IP.'
+  origin_ip="${BASH_REMATCH[1]}"
+  if ! ip route get "$origin_ip" | grep -q 'dev wt0'; then
+    info 'Origin not routed through wt0. Dashboard is ready; complete NetBird policies and rerun to configure sync.'
+    exit 0
+  fi
+  origin_user=$(ask 'Main AdGuard username' 'admin')
+  origin_pass=$(secret 'Main AdGuard password')
+  [[ -n "$origin_pass" ]] || fail 'Missing main AdGuard password.'
+  if [[ ! -x /usr/local/bin/adguardhome-sync ]]; then
+    curl -fsSL --retry 2 --max-time 120 https://github.com/bakito/adguardhome-sync/releases/download/v0.10.2/adguardhome-sync_0.10.2_linux_amd64.tar.gz -o "$WORK/sync.tgz"
+    printf '%s  %s\n' '60dc3a56e480421168d5058559a4dea0c1e6a70e41a008e17c4ea6b2f971e863' "$WORK/sync.tgz" | sha256sum -c -
+    mkdir "$WORK/sync"
+    tar -xzf "$WORK/sync.tgz" -C "$WORK/sync"
+    sync_bin=$(find "$WORK/sync" -type f -name adguardhome-sync -print -quit)
+    [[ -n "$sync_bin" ]] || fail 'Sync binary not found.'
+    install -m 755 "$sync_bin" /usr/local/bin/adguardhome-sync
+  fi
+  # Validate both endpoints before enabling one-way sync.
+  export origin_pass origin_user origin AG_URL
+  jq -nr '(env.origin_user+":"+env.origin_pass)|"user = "+@json' > "$WORK/origin-curl.conf"
+  jq -r '(.username+":"+.password)|"user = "+@json' /etc/edge-lite/adguard-auth.json > "$WORK/local-curl.conf"
+  if ! curl -fsS --max-time 10 -K "$WORK/origin-curl.conf" "$origin/control/status" | jq -e 'type=="object" and has("running")' >/dev/null ||
+     ! curl -fsS --max-time 5 -K "$WORK/local-curl.conf" "$AG_URL/control/status" | jq -e 'type=="object" and has("running")' >/dev/null; then
+    info 'Sync deferred: check NetBird access and both AdGuard credentials, then rerun.'
+    exit 0
+  fi
+  rm -f "$WORK/origin-curl.conf" "$WORK/local-curl.conf"
+  jq -n --slurpfile local /etc/edge-lite/adguard-auth.json '{
+    cron:"*/15 * * * *",runOnStart:true,continueOnError:true,api:{port:0},
+    origin:{url:env.origin,username:env.origin_user,password:env.origin_pass},
+    replica:{url:env.AG_URL,username:$local[0].username,password:$local[0].password,autoSetup:false},
+    features:{dns:{accessLists:false,serverConfig:false,rewrites:false},dhcp:{serverConfig:false,staticLeases:false},generalSettings:false,protectionStatus:false,queryLogConfig:false,statsConfig:false,clientSettings:false,services:true,filters:{blacklist:true,whitelist:true,userRules:true},theme:false,tlsConfig:false}
+  }' > /etc/edge-lite/sync.json
+  unset origin_pass origin_user
+  chmod 600 /etc/edge-lite/sync.json
+  cat > /etc/init.d/edge-lite-sync <<'SERVICE'
+#!/sbin/openrc-run
+command="/usr/local/bin/adguardhome-sync"
+command_args="run --config /etc/edge-lite/sync.json"
+supervisor=supervise-daemon
+pidfile="/run/edge-lite-sync.pid"
+respawn_delay=30
+depend(){ need net; after netbird adguardhome; }
+SERVICE
+  chmod 755 /etc/init.d/edge-lite-sync
+  rc-update add edge-lite-sync default
+  rc-service edge-lite-sync restart
+fi
+
+
