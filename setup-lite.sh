@@ -190,6 +190,8 @@ command_args="-c /etc/adguardhome/AdGuardHome.yaml -w /var/lib/adguard"
 command_user="adguard:adguard"
 command_background="yes"
 pidfile="/run/adguardhome.pid"
+output_log="/var/log/adguardhome.log"
+error_log="/var/log/adguardhome.log"
 depend() { need net; }
 INIT
 chmod 755 /etc/init.d/adguardhome
@@ -290,25 +292,55 @@ fi
 chown -R adguard:adguard /etc/adguardhome /var/lib/adguard
 chmod 700 /etc/adguardhome /var/lib/adguard
 "$adguard_binary" --check-config -c /etc/adguardhome/AdGuardHome.yaml \
-  -w /var/lib/adguard >/dev/null 2>&1 || fail 'AdGuard configuration validation failed.'
+  -w /var/lib/adguard || fail 'AdGuard configuration validation failed.'
 
 rc-update add adguardhome default >/dev/null 2>&1 || true
 rc-service adguardhome status >/dev/null 2>&1 ||
   rc-service adguardhome start || fail 'AdGuard failed to start.'
 
+info 'Waiting for AdGuard DNS to become ready (up to 45 seconds)'
 adguard_uid="$(id -u adguard)"
-for _ in $(seq 1 15); do
-  running_pid="$(pidof AdGuardHome 2>/dev/null | awk '{print $1}')"
+ready=0
+for _ in $(seq 1 45); do
+  running_pid="$(cat /run/adguardhome.pid 2>/dev/null || true)"
   running_uid=""
-  if [ -n "$running_pid" ] && [ -r "/proc/$running_pid/status" ]; then
+  if [[ "$running_pid" =~ ^[0-9]+$ && -r "/proc/$running_pid/status" ]]; then
     running_uid="$(awk '/^Uid:/ {print $2; exit}' "/proc/$running_pid/status")"
   fi
-  [ "$running_uid" = "$adguard_uid" ] && break
+  if [[ "$running_uid" == "$adguard_uid" ]]; then
+    tcp="$(ss -Hlntp 'sport = :53' 2>/dev/null || true)"
+    udp="$(ss -Hlnup 'sport = :53' 2>/dev/null || true)"
+    if [[ "$tcp" == *AdGuardHome* && "$udp" == *AdGuardHome* ]]; then
+      ready=1
+      break
+    fi
+  fi
   sleep 1
 done
-[ "${running_uid:-}" = "$adguard_uid" ] || fail 'AdGuard is not running as its service account.'
-ss -lntup | grep -Eq '[:.]53[[:space:]]' || fail 'AdGuard is not listening on DNS port 53.'
-nslookup example.com 127.0.0.1 >/dev/null 2>&1 || fail 'AdGuard local DNS lookup failed.'
+adguard_diagnostics() {
+  printf '\nAdGuard service status:\n'
+  rc-service adguardhome status || true
+  printf '\nDNS and web listeners:\n'
+  ss -lntup 'sport = :53 or sport = :3000 or sport = :3001' || ss -lntup || true
+  printf '\nExecutable capabilities:\n'
+  getcap "$adguard_binary" || true
+  printf '\nRecent service logs (if available):\n'
+  if [[ -f /var/log/adguardhome.log ]]; then tail -n 30 /var/log/adguardhome.log; fi
+  if command -v logread >/dev/null; then logread 2>/dev/null | grep -i adguard | tail -n 30 || true; fi
+  printf '\nDNS configuration (excluding credentials):\n'
+  awk '/^dns:/{inside=1;next} inside && /^[^[:space:]]/{exit} inside && (/^  port:/ || /^  bind_hosts:/ || /^  - /){print}' /etc/adguardhome/AdGuardHome.yaml
+  printf '\nExisting configuration and password have been preserved.\n'
+}
+if [[ "$ready" != 1 ]]; then
+  adguard_diagnostics
+  fail 'AdGuard did not open both TCP and UDP port 53 as its service account.'
+fi
+dns_result="$(dig @127.0.0.1 example.com A +time=3 +tries=2 2>&1 || true)"
+if [[ "$dns_result" != *"status: NOERROR"* ]]; then
+  adguard_diagnostics
+  fail 'AdGuard owns port 53 but the local DNS lookup failed. Check upstream DNS and the bind address.'
+fi
+info 'AdGuard DNS verified on TCP/UDP 53'
 install -o adguard -g adguard -m 600 /dev/null /var/lib/adguard/.edge-bootstrap-complete
 
 
