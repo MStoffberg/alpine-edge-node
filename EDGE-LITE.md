@@ -10,13 +10,13 @@ Log in to the Alpine x86_64 node, become root, and keep a working SSH session/co
 apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
 ```
 
-Use an existing administrator account, e.g. `keiki`. Enter the hostname (e.g. `angela`), house display name, optional public SSH-key URL, optional NetBird setup key, links to the main household portal and local NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
+Use an existing administrator account, e.g. `keiki`. Installation and firewall activation proceed automatically. Enter the hostname (e.g. `angela`), house display name, optional NetBird setup key, links to the main household portal and local NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
 
 For a fresh AdGuard installation, the wizard API is temporarily bound to loopback port 3001, with the final admin service on 3000. If automatic configuration fails, the script shows the actual response and listener information and offers an SSH tunnel to finish the wizard. Existing valid AdGuard configuration is kept. The first-run password (if generated successfully) is at `/root/edge-node-secrets/adguard-bootstrap-password`.
 
 ## SSH
 
-The original installer imported public keys from https://github.com/MStoffberg.keys. The new installer only imports a URL you provide. The matching private key remains on your PC. Keep the prompt blank to preserve existing keys. Do not disable password/root login until you have verified a separate key-based login.
+The original installer imported public keys from https://github.com/MStoffberg.keys. The new installer imports these keys automatically by default. To skip key import, run `EDGE_SSH_KEY_URL='' bash /root/setup-lite.sh`. Set `EDGE_SSH_KEY_URL` to another HTTPS public-key URL to override. The matching private key remains on your PC. Existing authorized keys are preserved. Do not disable password/root login until you have verified a separate key-based login.
 
 ```sh
 ssh keiki@angela.local
@@ -26,7 +26,7 @@ ssh keiki@angela.local
 
 Open `http://angela.local/` or the LAN IPv4 address. Family members receive local links, aggregate DNS stats, router reachability, VPN state, memory/disk/uptime. The camera link opens the local NVR's own interface; no video proxy or recording service is installed. A sync-service indicator reports service status, not confirmed sync success. No passwords or setup keys are included in the static files.
 
-The dashboard is served by a dedicated nginx worker, and a shell collector refreshes a small JSON file every 30 seconds. No Go build, frontend framework or dashboard API service is required. OpenRC and a 15-minute health check restart stopped services.
+Bare hostnames are accepted; public domains default to HTTPS and IP addresses and `.local` hosts default to HTTP. Enter `skip` to omit a link. The dashboard is served by a dedicated nginx worker, and a shell collector refreshes a small JSON file every 30 seconds. No Go build, frontend framework or dashboard API service is required. OpenRC and a 15-minute health check restart stopped services.
 
 ## NetBird and DNS sync
 
