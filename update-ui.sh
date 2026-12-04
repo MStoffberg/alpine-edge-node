@@ -77,7 +77,7 @@ async function refresh(){try{
  set('house',s.house||'Welcome home');document.title=(s.house||'Home')+' · Home network';set('updated','Last updated '+new Date(s.timestamp).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}));online(true,'Online');
  link('home',s.homeUrl);link('camera',s.nvrUrl);
  const ag=new URL(location.href);ag.port=s.adguardPort;ag.pathname='/';ag.search='';ag.hash='';
- link('adguard',!s.hardened||isVPN?ag.href:null);
+ link('adguard',ag.href);
  link('routerLink',/^(\d{1,3}\.){3}\d{1,3}$/.test(s.routerIP||'')?'http://'+s.routerIP+'/':null);
  link('netbirdLink','https://app.netbird.io/');
  el('noLinks').hidden=Array.from(document.querySelectorAll('.shortcut')).some(a=>!a.hidden);
