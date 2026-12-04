@@ -356,12 +356,12 @@ command_user="adguard:adguard"
 directory="/var/lib/adguard"
 command_background="yes"
 pidfile="/run/adguardhome.pid"
-output_log="/var/log/adguardhome.log"
-error_log="/var/log/adguardhome.log"
+output_log="/var/lib/adguard/edge-service.log"
+error_log="/var/lib/adguard/edge-service.log"
 depend() { need net; }
 start_pre() {
-  checkpath -f -m 0600 -o adguard:adguard /var/lib/adguard/edge-startup.log
-  checkpath -f -m 0600 -o adguard:adguard /var/log/adguardhome.log
+  checkpath -f -m 0600 -o adguard:adguard /var/lib/adguard/edge-startup.log || return 1
+  checkpath -f -m 0600 -o adguard:adguard /var/lib/adguard/edge-service.log
 }
 INIT
 chmod 755 /etc/init.d/adguardhome
@@ -472,7 +472,7 @@ if ! rc-service adguardhome status >/dev/null 2>&1; then
     rm -f /run/adguardhome.pid
   fi
   if ! rc-service adguardhome start; then
-    tail -n 30 /var/lib/adguard/edge-startup.log /var/log/adguardhome.log 2>/dev/null || true
+    tail -n 30 /var/lib/adguard/edge-startup.log /var/lib/adguard/edge-service.log 2>/dev/null || true
     fail 'AdGuard failed to start; see the startup logs above.'
   fi
 fi
@@ -504,7 +504,7 @@ adguard_diagnostics() {
   printf '\nExecutable capabilities:\n'
   if command -v getcap >/dev/null; then getcap "$adguard_binary" || true; fi
   printf '\nRecent service logs (if available):\n'
-  for logfile in /var/lib/adguard/edge-startup.log /var/log/adguardhome.log; do
+  for logfile in /var/lib/adguard/edge-startup.log /var/lib/adguard/edge-service.log /var/log/adguardhome.log; do
     if [[ -s "$logfile" ]]; then tail -n 30 "$logfile"; fi
   done
   if command -v logread >/dev/null; then logread 2>/dev/null | grep -i adguard | tail -n 30 || true; fi
