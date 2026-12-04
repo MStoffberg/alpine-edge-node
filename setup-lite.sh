@@ -351,13 +351,18 @@ cat > /etc/init.d/adguardhome <<'INIT'
 #!/sbin/openrc-run
 name="AdGuard Home"
 command="/opt/adguardhome/AdGuardHome"
-command_args="-c /etc/adguardhome/AdGuardHome.yaml -w /var/lib/adguard"
+command_args="-c /etc/adguardhome/AdGuardHome.yaml -w /var/lib/adguard --logfile /var/lib/adguard/edge-startup.log"
 command_user="adguard:adguard"
+directory="/var/lib/adguard"
 command_background="yes"
 pidfile="/run/adguardhome.pid"
 output_log="/var/log/adguardhome.log"
 error_log="/var/log/adguardhome.log"
 depend() { need net; }
+start_pre() {
+  checkpath -f -m 0600 -o adguard:adguard /var/lib/adguard/edge-startup.log
+  checkpath -f -m 0600 -o adguard:adguard /var/log/adguardhome.log
+}
 INIT
 chmod 755 /etc/init.d/adguardhome
 
@@ -461,7 +466,15 @@ chmod 700 /etc/adguardhome /var/lib/adguard
 
 rc-update add adguardhome default >/dev/null 2>&1 || true
 if ! rc-service adguardhome status >/dev/null 2>&1; then
-  rc-service adguardhome start || fail 'AdGuard failed to start; inspect /var/log/adguardhome.log.'
+  # Only forget stale OpenRC state when no AdGuard process remains.
+  if ! pidof AdGuardHome >/dev/null 2>&1; then
+    rc-service adguardhome zap
+    rm -f /run/adguardhome.pid
+  fi
+  if ! rc-service adguardhome start; then
+    tail -n 30 /var/lib/adguard/edge-startup.log /var/log/adguardhome.log 2>/dev/null || true
+    fail 'AdGuard failed to start; see the startup logs above.'
+  fi
 fi
 
 info 'Waiting for AdGuard DNS to become ready (up to 45 seconds)'
@@ -491,7 +504,9 @@ adguard_diagnostics() {
   printf '\nExecutable capabilities:\n'
   if command -v getcap >/dev/null; then getcap "$adguard_binary" || true; fi
   printf '\nRecent service logs (if available):\n'
-  if [[ -f /var/log/adguardhome.log ]]; then tail -n 30 /var/log/adguardhome.log; fi
+  for logfile in /var/lib/adguard/edge-startup.log /var/log/adguardhome.log; do
+    if [[ -s "$logfile" ]]; then tail -n 30 "$logfile"; fi
+  done
   if command -v logread >/dev/null; then logread 2>/dev/null | grep -i adguard | tail -n 30 || true; fi
   printf '\nDNS configuration (excluding credentials):\n'
   awk '/^dns:/{inside=1;next} inside && /^[^[:space:]]/{exit} inside && (/^  port:/ || /^  bind_hosts:/ || /^  - /){print}' /etc/adguardhome/AdGuardHome.yaml
