@@ -67,3 +67,17 @@ rc-update del edge-firewall default
 This removes only the edge_input table, not NetBird's tables. Do not leave the node unprotected on an untrusted network.
 
 The script does not configure BIOS power recovery, router DHCP, NVRs, central access policies, full system upgrades or automatic backups beyond its pre-install configuration copies. It has not yet been physically tested on Angela or Loki.
+
+## Family hostname and final security hardening
+
+The installer asks for the node hostname and a separate family dashboard hostname. For example, keep `angela` as the system name and enter `aqilah` or `aqilah.local` for the dashboard to advertise `http://aqilah.local/` through Avahi. This requires mDNS support on the LAN; arbitrary DNS suffixes are not automatically provisioned.
+
+After verifying a separate OpenSSH key-based login over NetBird, run as root:
+
+```sh
+/usr/local/sbin/edge-harden start keiki
+```
+
+Type HARDEN, open a new key-based OpenSSH connection over NetBird, then run `doas /usr/local/sbin/edge-harden confirm` and type CONFIRM within five minutes. Unconfirmed changes roll back automatically (including on reboot). Keep console access and the first SSH session open. Use `edge-harden rollback` for a pending change or `edge-harden disable` to undo confirmed hardening.
+
+The staged policy blocks LAN SSH and AdGuard administration, disables OpenSSH root and password authentication, and keeps LAN DNS, HTTP dashboard and mDNS working. Both edge firewall tables accept all traffic arriving on the NetBird interface, subject to NetBird's access policies and other host rules. Do not grant untrusted devices access through a broad default policy. NetBird's built-in SSH server is separate and is not modified. No forwarding restrictions are added. The local dashboard hides its AdGuard admin link when hardened; remote access uses the NetBird IP. Physical integration testing is still required.
