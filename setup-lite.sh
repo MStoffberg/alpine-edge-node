@@ -12,7 +12,7 @@ WORK=$(mktemp -d /tmp/edge-lite.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-apk add --no-cache curl ca-certificates jq iproute2 openssh doas nftables libcap-setcap libcap-getcap bind-tools avahi avahi-tools dbus nginx
+apk add --no-cache curl ca-certificates jq iproute2 doas nftables libcap-setcap libcap-getcap bind-tools avahi avahi-tools dbus nginx
 LAN_IF=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
 LAN_IP=$(ip -4 -o addr show dev "$LAN_IF" scope global | awk 'NR==1{split($4,a,"/");print a[1]}')
 [[ -n "$LAN_IP" ]] || fail 'No LAN IPv4 address.'
@@ -26,7 +26,7 @@ LOCAL_HOST="${LOCAL_HOST%.local}"
 prior_house=''
 if [[ -s /etc/edge-lite/dashboard.json ]]; then prior_house=$(jq -r '.house // empty' /etc/edge-lite/dashboard.json); fi
 HOUSE_NAME=$(ask 'House display name' "${prior_house:-Aqilahs House}")
-ADMIN_USER=$(ask 'Existing SSH administrator' 'keiki')
+ADMIN_USER=$(ask 'Existing NetBird SSH administrator' 'keiki')
 [[ "$HOSTNAME_SET" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Invalid hostname.'
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$ADMIN_USER" != root ]] || fail 'Invalid administrator.'
 id "$ADMIN_USER" >/dev/null 2>&1 || fail "Create user first: adduser $ADMIN_USER"
@@ -47,170 +47,19 @@ addgroup "$ADMIN_USER" wheel 2>/dev/null || true
 install -d -m 755 /etc/doas.d
 printf 'permit :wheel\n' > /etc/doas.d/edge.conf
 chmod 600 /etc/doas.d/edge.conf
-admin_home=$(awk -F: -v u="$ADMIN_USER" '$1==u{print $6}' /etc/passwd)
-admin_group=$(id -gn "$ADMIN_USER")
-# Default to the owner's public keys; set EDGE_SSH_KEY_URL="" to keep existing keys only.
-key_url="${EDGE_SSH_KEY_URL-https://github.com/MStoffberg.keys}"
-if [[ -n "$key_url" ]]; then info "Importing SSH public keys from $key_url"; fi
-if [[ -n "$key_url" ]]; then
-  [[ "$key_url" == https://* ]] || fail 'HTTPS public key URL required.'
-  curl -fsSL --max-time 30 "$key_url" -o "$WORK/keys"
-  [[ -s "$WORK/keys" ]] || fail 'No keys downloaded.'
-  while IFS= read -r key || [[ -n "$key" ]]; do
-    [[ -z "$key" ]] || printf '%s\n' "$key" | ssh-keygen -lf - >/dev/null || fail 'Invalid public key.'
-  done < "$WORK/keys"
-  install -d -m 700 -o "$ADMIN_USER" -g "$admin_group" "$admin_home/.ssh"
-  touch "$admin_home/.ssh/authorized_keys"
-  while IFS= read -r key || [[ -n "$key" ]]; do
-    [[ -z "$key" ]] || grep -Fxq -- "$key" "$admin_home/.ssh/authorized_keys" || printf '%s\n' "$key" >> "$admin_home/.ssh/authorized_keys"
-  done < "$WORK/keys"
-  chown "$ADMIN_USER:$admin_group" "$admin_home/.ssh/authorized_keys"
-  chmod 600 "$admin_home/.ssh/authorized_keys"
-fi
-rc-update add sshd default
-rc-service sshd status >/dev/null 2>&1 || rc-service sshd start
-
-# Install the staged hardening helper before applying the firewall.
-cat > /usr/local/sbin/edge-harden <<'EDGE_HARDEN'
-#!/bin/sh
-# Staged hardening: keep the existing session and verify a second OpenSSH login.
-set -eu
-umask 077
-[ "$(id -u)" = 0 ] || { echo 'Run as root.' >&2; exit 1; }
-state=/etc/edge-lite
-pending="$state/hardening-pending"
-confirmed="$state/hardened"
-backup="$state/sshd_config.before-hardening"
-config=/etc/ssh/sshd_config
-live=/run/edge-hardening-active
-guard=edge_admin_guard
-remove_guard(){
-  if nft list table inet "$guard" >/dev/null 2>&1; then nft delete table inet "$guard"; fi
-}
-apply_guard(){
-  if [ ! -e "$confirmed" ] && [ ! -e "$pending" ]; then remove_guard; return; fi
-  port=3000
-  if [ -s "$state/dashboard.json" ]; then
-    port=$(jq -r '.adguardApi | split(":") | last' "$state/dashboard.json")
-  fi
-  case "$port" in ''|*[!0-9]*) echo 'Invalid AdGuard admin port.' >&2; return 1;; esac
-  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
-  adminports="22, 3000"
-  case "$port" in 22|80|3000) ;; *) adminports="$adminports, $port";; esac
-  [ "$port" != 80 ] || { echo 'AdGuard admin must not share the public family dashboard port 80.' >&2; return 1; }
-  tmp=$(mktemp /run/edge-guard.XXXXXX)
-  if nft list table inet "$guard" >/dev/null 2>&1; then echo "delete table inet $guard" > "$tmp"; fi
-  cat >> "$tmp" <<RULES
-table inet $guard {
- chain input {
-  type filter hook input priority 10; policy accept;
-  iifname "lo" accept
-  ct state invalid drop
-  ct state established,related accept
-  iifname "wt0" accept comment "NetBird manages trusted peer access"
-  iifname != "wt0" tcp dport { $adminports } drop
- }
-}
-RULES
-  if nft -c -f "$tmp" && nft -f "$tmp"; then rm -f "$tmp"; else rm -f "$tmp"; return 1; fi
-}
-reload_ssh(){
-  /usr/sbin/sshd -t && { rc-service sshd reload || rc-service sshd restart; }
-}
-rollback(){
-  # Atomic claim prevents a simultaneous confirmation and timed rollback.
-  if [ "$#" -gt 0 ] && [ "$(cat "$pending" 2>/dev/null || true)" != "$1" ]; then return 0; fi
-  if ! mv "$pending" "$state/hardening-rolling-back" 2>/dev/null; then return 0; fi
-  cp -p "$backup" "$config"
-  rm -f "$confirmed" "$live"
-  remove_guard
-  reload_ssh
-  rm -f "$state/hardening-rolling-back"
-  logger -t edge-harden 'Hardening rolled back'
-  echo 'Previous SSH and firewall access restored.'
-}
-case "${1:-}" in
-  apply)
-    # Reboot during an unconfirmed change restores the previous SSH settings.
-    if [ -e "$pending" ] && [ ! -e "$live" ]; then rollback; fi
-    apply_guard
-    ;;
-  start)
-    [ ! -e "$confirmed" ] || { echo 'Already hardened.'; apply_guard; exit 0; }
-    [ ! -e "$pending" ] && [ ! -e "$state/hardening-rolling-back" ] || { echo 'An earlier attempt is pending. Use rollback first.'; exit 1; }
-    user="${2:-keiki}"
-    id "$user" >/dev/null 2>&1 && [ "$user" != root ] || { echo 'Specify an existing non-root administrator.'; exit 1; }
-    home=$(awk -F: -v u="$user" '$1==u{print $6}' /etc/passwd)
-    [ -s "$home/.ssh/authorized_keys" ] || { echo 'No administrator authorized_keys; configure a key first.'; exit 1; }
-    ip link show wt0 >/dev/null 2>&1 || { echo 'NetBird interface is not up.'; exit 1; }
-    netbird status --json | jq -e '.management.connected == true' >/dev/null || { echo 'NetBird management not connected.'; exit 1; }
-    echo "Before proceeding, test OpenSSH from a separate NetBird-connected computer: ssh -o PreferredAuthentications=publickey -o PasswordAuthentication=no $user@NETBIRD_IP"
-    echo 'Keep your current session open. You have 5 minutes to confirm from a fresh key-based SSH session. Do not reboot while testing.'
-    printf 'Type HARDEN after testing: '
-    read -r answer
-    [ "$answer" = HARDEN ] || exit 0
-    # Reject custom Match sections rather than silently ignoring their overrides.
-    if grep -Eiq '^[[:space:]]*Match[[:space:]]' "$config" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
-      echo 'Custom SSH Match rules found; review manually before hardening.' >&2; exit 1
-    fi
-    cp -p "$config" "$backup"
-    candidate=$(mktemp /etc/ssh/edge-sshd.XXXXXX)
-    {
-      printf '%s\n' '# Edge Lite managed hardening' 'PermitRootLogin no' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' 'AuthenticationMethods publickey' 'PermitEmptyPasswords no' 'MaxAuthTries 3'
-      cat "$config"
-    } > "$candidate"
-    if ! /usr/sbin/sshd -t -f "$candidate"; then rm -f "$candidate"; exit 1; fi
-    effective=$(/usr/sbin/sshd -T -f "$candidate")
-    for rule in 'permitrootlogin no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'authenticationmethods publickey'; do
-      if ! printf '%s\n' "$effective" | grep -Fxq "$rule"; then rm -f "$candidate"; echo "Effective SSH setting mismatch: $rule" >&2; exit 1; fi
-    done
-    chmod 600 "$candidate"
-    token=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
-    printf '%s\n' "$token" > "$pending"
-    touch "$live"
-    # Arm the independent rollback before changing access.
-    nohup /bin/sh -c 'sleep 300; /usr/local/sbin/edge-harden rollback "$1"' edge-rollback "$token" </dev/null >> /var/log/edge-harden.log 2>&1 &
-    if ! mv "$candidate" "$config" || ! reload_ssh || ! apply_guard; then rollback; exit 1; fi
-    echo 'Temporary hardened policy active.'
-    echo 'Open a NEW NetBird OpenSSH session using your public key, then run:'
-    echo '  doas /usr/local/sbin/edge-harden confirm'
-    echo 'If it fails, leave the existing session open and wait for rollback, or run edge-harden rollback.'
-    ;;
-  confirm)
-    [ -e "$pending" ] || { echo 'No pending hardening.'; exit 1; }
-    echo 'Confirm only from a newly tested OpenSSH public-key session over NetBird.'
-    printf 'Type CONFIRM: '
-    read -r answer
-    [ "$answer" = CONFIRM ] || exit 0
-    mv "$pending" "$confirmed"
-    rm -f "$live"
-    apply_guard
-    echo 'Hardening is now persistent.'
-    ;;
-  rollback) shift; rollback "$@" ;;
-  disable)
-    if [ -e "$pending" ]; then rollback; exit; fi
-    [ -e "$confirmed" ] || exit 0
-    cp -p "$backup" "$config"
-    rm -f "$confirmed" "$live"
-    remove_guard
-    reload_ssh
-    echo 'Hardening disabled.'
-    ;;
-  *) echo 'Usage: edge-harden start [admin-user] | confirm | rollback | disable | apply'; exit 2 ;;
-esac
-EDGE_HARDEN
-chmod 755 /usr/local/sbin/edge-harden
-
-# Firewall rebuilt from the current LAN on every boot, no fixed address.
+# Bootstrap the firewall without installing or starting OpenSSH.
 cat > /usr/local/sbin/edge-lite-firewall <<'FIREWALL'
 #!/bin/sh
 set -eu
 iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
 subnet=$(ip -4 route show dev "$iface" scope link | awk '$1 ~ /^[0-9.]+\/[0-9]+$/ {print $1;exit}')
-[ -n "$subnet" ] || exit 1
 case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
 case "$subnet" in *[!0-9./]*|'') exit 1;; esac
+lan_ports="53, 80"
+# Preserve existing OpenSSH access until the owner has tested NetBird SSH.
+if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
+  lan_ports="22, 53, 80, 3000"
+fi
 tmp=$(mktemp /run/edge-lite-nft.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 if nft list table inet edge_input >/dev/null 2>&1; then echo 'delete table inet edge_input' > "$tmp"; fi
@@ -219,21 +68,20 @@ table inet edge_input {
  chain input {
   type filter hook input priority -5; policy drop;
   iifname "lo" accept
-  ct state established,related accept
   ct state invalid drop
+  iifname "wt0" accept comment "NetBird manages trusted peer access"
+  ct state established,related accept
   ip protocol icmp accept
   meta l4proto ipv6-icmp accept
   iifname "$iface" udp sport 67 udp dport 68 accept
   udp dport 51820 accept
-  iifname "$iface" ip saddr $subnet tcp dport { 22, 53, 80, 3000 } accept
+  iifname "$iface" ip saddr $subnet tcp dport { $lan_ports } accept
   iifname "$iface" ip saddr $subnet udp dport { 53, 5353 } accept
-  iifname "wt0" accept comment "NetBird manages trusted peer access"
  }
 }
 RULES
 nft -c -f "$tmp"
 nft -f "$tmp"
-/usr/local/sbin/edge-harden apply
 FIREWALL
 chmod 755 /usr/local/sbin/edge-lite-firewall
 cat > /etc/init.d/edge-firewall <<'SERVICE'
@@ -241,7 +89,7 @@ cat > /etc/init.d/edge-firewall <<'SERVICE'
 description="Edge node LAN/VPN host firewall"
 depend(){ need net; before netbird edge-lite-web; }
 start(){ ebegin "Applying edge firewall"; /usr/local/sbin/edge-lite-firewall; eend $?; }
-stop(){ ebegin "Removing edge firewall"; nft delete table inet edge_input 2>/dev/null || true; nft delete table inet edge_admin_guard 2>/dev/null || true; eend 0; }
+stop(){ ebegin "Removing edge firewall"; nft delete table inet edge_input 2>/dev/null || true; eend 0; }
 SERVICE
 chmod 755 /etc/init.d/edge-firewall
 /usr/local/sbin/edge-lite-firewall
@@ -261,13 +109,13 @@ if command -v netbird >/dev/null && netbird_owns_dns53; then
   printf 'Moving its resolver to %s. This may briefly reconnect NetBird.\n' "$NB_DNS_RESOLVER"
   printf 'Use a local console or LAN SSH; if connected only through NetBird, reconnect locally before proceeding.\n'
   [[ $(ask 'Safe to reconfigure NetBird now? (yes/no)' 'no') == yes ]] || fail 'DNS conflict left unchanged. Rerun locally to repair it.'
-  netbird up --dns-resolver-address "$NB_DNS_RESOLVER" || fail 'Could not reconfigure NetBird DNS; existing enrolment preserved.'
+  netbird up --dns-resolver-address "$NB_DNS_RESOLVER" --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false || fail 'Could not reconfigure NetBird DNS; existing enrolment preserved.'
   for _ in $(seq 1 20); do
     if ! netbird_owns_dns53; then break; fi
     sleep 1
   done
   if netbird_owns_dns53; then
-    fail 'NetBird still holds port 53. From local console or LAN SSH, run: netbird down && netbird up --dns-resolver-address 127.0.0.1:5053; then rerun this installer.'
+    fail 'NetBird still holds port 53. From local console or LAN SSH, run: netbird down && netbird up --dns-resolver-address 127.0.0.1:5053 --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false; then rerun this installer.'
   fi
 fi
 
@@ -549,9 +397,9 @@ if ! netbird status --json 2>/dev/null | jq -e '.management.connected == true' >
     printf '%s' "$setup_key" > "$WORK/netbird-key"
     unset setup_key
     if netbird up --help | grep -q -- '--setup-key-file'; then
-      netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" || info 'NetBird enrolment failed; retry later.'
+      netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false || info 'NetBird enrolment failed; retry later.'
     else
-      NB_SETUP_KEY="$(cat "$WORK/netbird-key")" netbird up --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" || info 'NetBird enrolment failed; retry later.'
+      NB_SETUP_KEY="$(cat "$WORK/netbird-key")" netbird up --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false || info 'NetBird enrolment failed; retry later.'
     fi
     rm -f "$WORK/netbird-key"
   fi
@@ -622,7 +470,6 @@ fi
 rm -f "$WORK/adguard-curl.conf"
 jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg localHost "$LOCAL_HOST" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg api "$AG_URL" '{house:$house,host:$host,localHost:$localHost,homeUrl:$home,nvrUrl:$nvr,adguardApi:$api}' > "$cfg"
 chmod 600 "$cfg"
-/usr/local/sbin/edge-harden apply
 
 # A static dashboard and a small collector: no application framework.
 install -d -m 755 /var/www/edge-lite
@@ -650,7 +497,7 @@ if netbird status --json 2>/dev/null | jq -e '.management.connected == true' >/d
 dns=false
 if nslookup example.com 127.0.0.1 >/dev/null 2>&1; then dns=true; fi
 hardened=false
-if [ -e /etc/edge-lite/hardened ] || [ -e /etc/edge-lite/hardening-pending ]; then hardened=true; fi
+if [ -e /etc/edge-lite/netbird-only ] || [ -e /etc/edge-lite/hardened ]; then hardened=true; fi
 sync=false
 if rc-service edge-lite-sync status >/dev/null 2>&1; then sync=true; fi
 uptime=$(cut -d. -f1 /proc/uptime)
@@ -830,13 +677,14 @@ fi
 rc-update add avahi-daemon default
 rc-service avahi-daemon restart
 curl -fsS --max-time 5 "http://$LAN_IP/" >/dev/null || fail 'Dashboard HTTP check failed.'
-printf '\nReady: http://%s.local/ or http://%s/\nSSH: ssh %s@%s.local\nBackups: %s\n' "$LOCAL_HOST" "$LAN_IP" "$ADMIN_USER" "$LOCAL_HOST" "$BACKUP"
-printf 'After testing OpenSSH through NetBird, run: /usr/local/sbin/edge-harden start %s\n' "$ADMIN_USER"
+printf '\nReady: http://%s.local/ or http://%s/\nBackups: %s\n' "$LOCAL_HOST" "$LAN_IP" "$BACKUP"
+printf 'Remote administration: netbird ssh %s@NETBIRD_IP\n' "$ADMIN_USER"
 printf 'Reserve an IP on the destination router, reboot after moving, test DNS, and only then change DHCP DNS. NetBird access policies are configured in the management console.\n'
 # Low-frequency restart checks, with no reboot loops or package upgrades.
 cat > /etc/periodic/15min/edge-lite-health <<'HEALTH'
 #!/bin/sh
-for service in sshd adguardhome netbird edge-lite-web edge-lite-status avahi-daemon; do
+# No OpenSSH watchdog: remote shell access is managed by NetBird.
+for service in adguardhome netbird edge-lite-web edge-lite-status avahi-daemon; do
   rc-service "$service" status >/dev/null 2>&1 || rc-service "$service" start >/dev/null 2>&1 || logger -t edge-lite "Could not restart $service"
 done
 if [ -s /etc/edge-lite/sync.json ]; then
@@ -846,6 +694,135 @@ HEALTH
 chmod 755 /etc/periodic/15min/edge-lite-health
 rc-update add crond default
 rc-service crond status >/dev/null 2>&1 || rc-service crond start
+# Install the same migration helper used for existing household nodes.
+cat > /usr/local/sbin/edge-netbird-only <<'NETBIRD_ONLY'
+#!/bin/sh
+# Migrate an installed Edge Lite node without restarting NetBird.
+set -eu
+umask 077
+[ "$(id -u)" = 0 ] && [ -f /etc/alpine-release ] || { echo 'Run as root on Alpine.' >&2; exit 1; }
+state=/etc/edge-lite
+[ -s "$state/dashboard.json" ] || { echo 'Edge Lite configuration not found.' >&2; exit 1; }
+status=$(netbird status)
+printf '%s\n' "$status" | grep -Eq '^Management: Connected[[:space:]]*$' || { echo 'NetBird is not connected. No changes made.' >&2; exit 1; }
+printf '%s\n' "$status" | grep -Eq '^SSH Server: Enabled[[:space:]]*$' || { echo 'NetBird SSH is not enabled. No changes made.' >&2; exit 1; }
+ip link show wt0 >/dev/null
+echo 'Keep your existing session and physical console available.'
+echo 'First verify netbird ssh USER@NETBIRD_IP and doas id from your Windows PC.'
+echo 'This disables OpenSSH and LAN administration, but leaves NetBird running.'
+printf 'Type NETBIRD after testing: '
+read -r answer </dev/tty
+[ "$answer" = NETBIRD ] || { echo 'Cancelled; no changes made.'; exit 1; }
+backup=$(mktemp -d /root/edge-netbird-migration.XXXXXX)
+for path in /usr/local/sbin/edge-lite-firewall /etc/init.d/edge-firewall /etc/periodic/15min/edge-lite-health /usr/local/sbin/edge-harden; do
+  if [ -e "$path" ]; then cp -p "$path" "$backup/$(basename "$path")"; fi
+done
+# Retire old OpenSSH rollback timers before they can restart sshd.
+for path in "$state/hardening-pending" "$state/hardening-rolling-back"; do
+  if [ -e "$path" ]; then mv "$path" "$backup/"; fi
+done
+rm -f /run/edge-hardening-active
+cat > /usr/local/sbin/edge-harden <<'RETIRED'
+#!/bin/sh
+# Old timers must not re-enable OpenSSH.
+case "${1:-}" in rollback|apply|disable) exit 0;; esac
+echo 'OpenSSH hardening is retired; use NetBird SSH.' >&2
+exit 1
+RETIRED
+chmod 755 /usr/local/sbin/edge-harden
+install -d -m 755 /usr/local/sbin /etc/periodic/15min
+cat > /usr/local/sbin/edge-lite-firewall <<'FIREWALL'
+#!/bin/sh
+set -eu
+iface=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
+subnet=$(ip -4 route show dev "$iface" scope link | awk '$1 ~ /^[0-9.]+\/[0-9]+$/ {print $1;exit}')
+case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
+case "$subnet" in *[!0-9./]*|'') exit 1;; esac
+lan_ports="53, 80"
+# Preserve existing OpenSSH access until the owner has tested NetBird SSH.
+if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
+  lan_ports="22, 53, 80, 3000"
+fi
+tmp=$(mktemp /run/edge-lite-nft.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+if nft list table inet edge_input >/dev/null 2>&1; then echo 'delete table inet edge_input' > "$tmp"; fi
+cat >> "$tmp" <<RULES
+table inet edge_input {
+ chain input {
+  type filter hook input priority -5; policy drop;
+  iifname "lo" accept
+  ct state invalid drop
+  iifname "wt0" accept comment "NetBird manages trusted peer access"
+  ct state established,related accept
+  ip protocol icmp accept
+  meta l4proto ipv6-icmp accept
+  iifname "$iface" udp sport 67 udp dport 68 accept
+  udp dport 51820 accept
+  iifname "$iface" ip saddr $subnet tcp dport { $lan_ports } accept
+  iifname "$iface" ip saddr $subnet udp dport { 53, 5353 } accept
+ }
+}
+RULES
+nft -c -f "$tmp"
+nft -f "$tmp"
+FIREWALL
+chmod 755 /usr/local/sbin/edge-lite-firewall
+cat > /etc/init.d/edge-firewall <<'SERVICE'
+#!/sbin/openrc-run
+description="Edge node LAN/VPN host firewall"
+depend(){ need net; before netbird edge-lite-web; }
+start(){ ebegin "Applying edge firewall"; /usr/local/sbin/edge-lite-firewall; eend $?; }
+stop(){ ebegin "Removing edge firewall"; nft delete table inet edge_input 2>/dev/null || true; eend 0; }
+SERVICE
+chmod 755 /etc/init.d/edge-firewall
+# Apply the replacement input table atomically. Existing VPN traffic stays allowed.
+touch "$state/netbird-only"
+if ! /usr/local/sbin/edge-lite-firewall; then
+  rm -f "$state/netbird-only"
+  echo "Firewall update failed. Recovery files: $backup" >&2
+  exit 1
+fi
+if nft list table inet edge_admin_guard >/dev/null 2>&1; then nft delete table inet edge_admin_guard; fi
+touch "$state/hardened"
+rc-update add edge-firewall default
+rc-service edge-firewall status >/dev/null 2>&1 || rc-service edge-firewall start
+cat > /etc/periodic/15min/edge-lite-health <<'HEALTH'
+#!/bin/sh
+# No OpenSSH watchdog: remote shell access is managed by NetBird.
+for service in adguardhome netbird edge-lite-web edge-lite-status avahi-daemon; do
+  rc-service "$service" status >/dev/null 2>&1 || rc-service "$service" start >/dev/null 2>&1 || logger -t edge-lite "Could not restart $service"
+done
+if [ -s /etc/edge-lite/sync.json ]; then
+  rc-service edge-lite-sync status >/dev/null 2>&1 || rc-service edge-lite-sync start >/dev/null 2>&1 || logger -t edge-lite 'Could not restart sync'
+fi
+HEALTH
+chmod 755 /etc/periodic/15min/edge-lite-health
+# Remove all configured OpenRC runlevels for the legacy SSH servers.
+for daemon in sshd dropbear; do
+  [ -e "/etc/init.d/$daemon" ] || continue
+  for runlevel in /etc/runlevels/*; do
+    if [ -L "$runlevel/$daemon" ]; then rc-update del "$daemon" "${runlevel##*/}"; fi
+  done
+  if rc-service "$daemon" status >/dev/null 2>&1; then rc-service "$daemon" stop; fi
+done
+if ss -Hlntp | grep -Eq 'users:\(\("(sshd|dropbear)"'; then
+  echo 'A legacy SSH listener remains. The LAN firewall blocks new SSH connections; inspect and stop the unmanaged listener manually.' >&2
+  exit 1
+fi
+rc-update add netbird default
+if [ -x /usr/local/sbin/edge-lite-status ]; then /usr/local/sbin/edge-lite-status || true; fi
+echo 'NetBird-only administration enabled. NetBird was not restarted.'
+echo "Recovery files: $backup"
+echo 'Old authorized_keys are preserved but no OpenSSH server is listening.'
+echo 'Test a second NetBird SSH connection and doas id before rebooting.'
+NETBIRD_ONLY
+chmod 755 /usr/local/sbin/edge-netbird-only
+if [[ ! -e /etc/edge-lite/netbird-only ]]; then
+  info 'Test NetBird SSH and doas id from another terminal before finalising access.'
+  if ! /usr/local/sbin/edge-netbird-only; then
+    info 'NetBird-only finalisation deferred. Run edge-netbird-only after testing.'
+  fi
+fi
 # Optional local pull sync. Only filtering policy by default; never clone DHCP.
 if [[ $(ask 'Configure AdGuard pull-sync from House 3 over NetBird? (yes/no)' 'no') == yes ]]; then
   origin=$(ask 'Main AdGuard URL using its NetBird IPv4 (http://100.x.x.x:3000)' '')
