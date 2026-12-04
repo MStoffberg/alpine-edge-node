@@ -1,0 +1,25 @@
+node:
+  hostname: "edge-node"
+  house_name: "House 1"
+dashboard:
+  port: 18080
+  bind: "127.0.0.1"
+discovery:
+  enabled: false
+  mdns_hostname: "edge"
+netbird:
+  use_cli: true
+adguard:
+  admin_url: "http://localhost:3000"
+router:
+  auto_detect: true
+  monitor_method: "icmp"
+  detection_interval: 300
+services: []
+hestoria:
+  api_url: ""
+collector_intervals:
+  system: 30
+  local_services: 60
+  router: 60
+  remote_services: 120

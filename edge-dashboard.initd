@@ -1,0 +1,71 @@
+#!/sbin/openrc-run
+
+name="Edge Dashboard"
+description="Read-only Alpine edge-node dashboard"
+command="/usr/local/bin/edge-dashboard"
+command_args="-config /etc/edge-dashboard/config.yaml -secrets /etc/edge-dashboard/secrets.yaml"
+command_user="edge-dashboard:edge-dashboard"
+command_background="yes"
+pidfile="/run/edge-dashboard.pid"
+supervisor="supervise-daemon"
+output_log="/var/log/edge-dashboard/edge-dashboard.log"
+error_log="/var/log/edge-dashboard/edge-dashboard-error.log"
+
+depend() {
+    need net
+    use edge-firewall
+    use logger
+    after edge-firewall netbird adguardhome avahi-daemon
+}
+
+checkconfig() {
+    config=/etc/edge-dashboard/config.yaml
+    secrets=/etc/edge-dashboard/secrets.yaml
+
+    [ -x "$command" ] || {
+        eerror "Dashboard binary is missing or not executable: $command"
+        return 1
+    }
+    [ -f "$config" ] || {
+        eerror "Dashboard config is missing: $config"
+        return 1
+    }
+    [ -f "$secrets" ] || {
+        eerror "Dashboard secrets file is missing: $secrets"
+        return 1
+    }
+
+    [ "$(stat -c '%U:%G:%a' "$config" 2>/dev/null)" = "root:edge-dashboard:640" ] || {
+        eerror "config.yaml must be root:edge-dashboard mode 0640"
+        return 1
+    }
+    [ "$(stat -c '%U:%G:%a' "$secrets" 2>/dev/null)" = "root:edge-dashboard:640" ] || {
+        eerror "secrets.yaml must be root:edge-dashboard mode 0640"
+        return 1
+    }
+
+    su -s /bin/sh -c "test -r '$config' && test -r '$secrets'" edge-dashboard || {
+        eerror "edge-dashboard user cannot read installed configuration"
+        return 1
+    }
+
+    if command -v yq >/dev/null 2>&1; then
+        yq e '.' "$config" >/dev/null 2>&1 || {
+            eerror "Invalid YAML in config.yaml"
+            return 1
+        }
+        yq e '.' "$secrets" >/dev/null 2>&1 || {
+            eerror "Invalid YAML in secrets.yaml"
+            return 1
+        }
+    fi
+}
+
+start_pre() {
+    checkconfig || return 1
+    checkpath --directory --owner edge-dashboard:edge-dashboard --mode 0750 /var/log/edge-dashboard
+}
+
+stop_post() {
+    rm -f "$pidfile"
+}

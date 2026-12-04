@@ -1,0 +1,152 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Go fmt
+        run: |
+          if [ -n "$(go fmt ./...)" ]; then
+            echo "go fmt failed - run 'go fmt ./...' locally"
+            exit 1
+          fi
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test with race detector
+        run: go test -race ./...
+
+      - name: Build static binary
+        run: |
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o edge-dashboard ./cmd/edge-dashboard
+
+      - name: Check binary size
+        run: |
+          SIZE=$(stat -c%s edge-dashboard)
+          SIZE_MB=$((SIZE / 1024 / 1024))
+          echo "Binary size: ${SIZE_MB} MB"
+          if [ $SIZE_MB -ge 15 ]; then
+            echo "Binary size ${SIZE_MB} MB exceeds 15 MB limit"
+            exit 1
+          fi
+
+      - name: Shell syntax check
+        run: |
+          for f in *.sh; do
+            bash -n "$f" || exit 1
+          done
+          for f in lib/*.sh; do
+            bash -n "$f" || exit 1
+          done
+
+      - name: ShellCheck
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: '.'
+          severity: error
+
+      - name: Contract tests
+        run: bash tests/contract.sh
+
+      - name: Platform tests
+        run: bash tests/platform_test.sh
+
+      - name: Comprehensive platform tests
+        run: bash tests/platform_comprehensive_test.sh
+
+      - name: Git diff check
+        run: git diff --check
+
+      - name: Alpine integration test status
+        run: |
+          echo "SKIPPED: Alpine integration test requires a privileged container."
+          echo "GitHub-hosted runners do not support --privileged or NET_ADMIN."
+          echo "Run 'bash gate.sh' on a self-hosted runner or locally with Docker"
+          echo "to execute tests/platform_comprehensive_test.sh in alpine:edge."
+          echo "Physical Alpine/OpenRC acceptance is performed on Loki."
+
+  acceptance:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: true
+
+      - name: Build
+        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o edge-dashboard ./cmd/edge-dashboard
+
+      - name: Start dashboard with fixture config
+        run: |
+          cat > config.ci.yaml << 'EOF'
+          node:
+            hostname: "edge-node"
+            house_name: "House 1"
+          dashboard:
+            port: 18080
+            bind: "127.0.0.1"
+          discovery:
+            enabled: false
+            mdns_hostname: "edge"
+          netbird:
+            use_cli: true
+          adguard:
+            admin_url: "http://localhost:3000"
+          router:
+            auto_detect: true
+            monitor_method: "icmp"
+            detection_interval: 300
+          services: []
+          hestoria:
+            api_url: ""
+          collector_intervals:
+            system: 30
+            local_services: 60
+            router: 60
+            remote_services: 120
+          EOF
+          ./edge-dashboard -config config.ci.yaml &
+          sleep 5
+
+      - name: Verify API honesty
+        run: |
+          curl -s http://localhost:18080/api/v1/status | jq -e '.timestamp != null and .router.detected_ip != null and .router.reachable == true'
+
+      - name: Check binary size again
+        run: |
+          SIZE=$(stat -c%s edge-dashboard)
+          SIZE_MB=$((SIZE / 1024 / 1024))
+          echo "Binary size: ${SIZE_MB} MB"
+
+      - name: Measure idle RSS
+        run: |
+          PID=$(pgrep -f "edge-dashboard.*config.ci")
+          RSS_KB=$(ps -o rss= -p $PID)
+          RSS_MB=$((RSS_KB / 1024))
+          echo "Idle RSS: ${RSS_MB} MB"
+          if [ $RSS_MB -ge 50 ]; then
+            echo "RSS ${RSS_MB} MB exceeds 50 MB limit"
+            exit 1
+          fi
