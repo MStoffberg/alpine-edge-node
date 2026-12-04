@@ -24,6 +24,10 @@ ADMIN_USER=$(ask 'Existing SSH administrator' 'keiki')
 id "$ADMIN_USER" >/dev/null 2>&1 || fail "Create user first: adduser $ADMIN_USER"
 printf 'LAN: %s (%s). Keep this SSH session open and have console access.\n' "$LAN_IP" "$LAN_IF"
 [[ $(ask 'Install/refresh household services and enable LAN/VPN firewall? (yes/no)' 'no') == yes ]] || exit 0
+# Minimal Alpine installs may not contain these directories.
+for dir in /usr/local/sbin /usr/local/bin /etc/periodic /etc/periodic/15min; do
+  if [[ ! -d "$dir" ]]; then install -d -m 755 "$dir"; fi
+done
 install -d -m 700 /etc/edge-lite /root/edge-lite-backups
 BACKUP=$(mktemp -d /root/edge-lite-backups/run.XXXXXX)
 for file in /etc/hostname /etc/edge-lite /etc/edge-node /etc/edge-dashboard /etc/init.d/edge-firewall /etc/adguardhome/AdGuardHome.yaml /etc/avahi/avahi-daemon.conf; do
