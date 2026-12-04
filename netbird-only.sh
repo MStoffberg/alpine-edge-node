@@ -5,9 +5,9 @@ umask 077
 [ "$(id -u)" = 0 ] && [ -f /etc/alpine-release ] || { echo 'Run as root on Alpine.' >&2; exit 1; }
 state=/etc/edge-lite
 [ -s "$state/dashboard.json" ] || { echo 'Edge Lite configuration not found.' >&2; exit 1; }
-status=$(netbird status)
+status=$(netbird status | sed "s/$(printf '\\033')\\[[0-9;]*[[:alpha:]]//g")
 printf '%s\n' "$status" | grep -Eq '^Management: Connected[[:space:]]*$' || { echo 'NetBird is not connected. No changes made.' >&2; exit 1; }
-printf '%s\n' "$status" | grep -Eq '^SSH Server: Enabled[[:space:]]*$' || { echo 'NetBird SSH is not enabled. No changes made.' >&2; exit 1; }
+printf '%s\n' "$status" | grep -Eiq '^[[:space:]]*SSH Server:[[:space:]]*Enabled([[:space:]]|$)' || { echo 'Could not verify NetBird SSH is enabled. No changes made.' >&2; printf '%s\n' "$status" | grep -i 'SSH Server' >&2 || true; exit 1; }
 ip link show wt0 >/dev/null
 echo 'Keep your existing session and physical console available.'
 echo 'First verify netbird ssh USER@NETBIRD_IP and doas id from your Windows PC.'
