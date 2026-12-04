@@ -71,19 +71,22 @@ for process in AdGuardHome netbird adguardhome-sync; do
     exit 1
   fi
 done
-# Remove our own firewall only, never flush all nftables tables.
+# Restore the SSH configuration before removing managed hardening state.
+if [ -x /usr/local/sbin/edge-harden ]; then /usr/local/sbin/edge-harden disable; fi
+# Remove our own firewall tables only, never flush all nftables tables.
 stop edge-firewall
 if command -v nft >/dev/null 2>&1 && nft list table inet edge_input >/dev/null 2>&1; then
   nft delete table inet edge_input
 fi
+if command -v nft >/dev/null 2>&1 && nft list table inet edge_admin_guard >/dev/null 2>&1; then nft delete table inet edge_admin_guard; fi
 for path in \
   /etc/init.d/edge-lite-sync /etc/init.d/edge-lite-status /etc/init.d/edge-lite-web \
   /etc/init.d/edge-dashboard /etc/init.d/adguardhome /etc/init.d/edge-firewall \
   /etc/edge-lite /etc/edge-dashboard /etc/edge-node \
-  /usr/local/sbin/edge-lite-firewall /usr/local/sbin/edge-lite-status /usr/local/sbin/edge-lite-loop \
+  /usr/local/sbin/edge-harden /usr/local/sbin/edge-lite-firewall /usr/local/sbin/edge-lite-status /usr/local/sbin/edge-lite-loop \
   /usr/local/bin/edge-dashboard /usr/local/bin/adguardhome-sync \
   /var/www/edge-lite /var/lib/edge-dashboard /var/log/edge-dashboard \
-  /var/log/edge-dashboard.log /var/log/edge-dashboard-error.log /var/log/adguardhome.log \
+  /var/log/edge-harden.log /var/log/edge-dashboard.log /var/log/edge-dashboard-error.log /var/log/adguardhome.log \
   /etc/logrotate.d/edge-dashboard /etc/conf.d/edge-dashboard \
   /opt/adguardhome /etc/adguardhome /var/lib/adguard \
   /etc/netbird /var/lib/netbird /var/log/netbird \
