@@ -23,7 +23,7 @@ ADMIN_USER=$(ask 'Existing SSH administrator' 'keiki')
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$ADMIN_USER" != root ]] || fail 'Invalid administrator.'
 id "$ADMIN_USER" >/dev/null 2>&1 || fail "Create user first: adduser $ADMIN_USER"
 printf 'LAN: %s (%s). Keep this SSH session open and have console access.\n' "$LAN_IP" "$LAN_IF"
-[[ $(ask 'Install/refresh household services and enable LAN/VPN firewall? (yes/no)' 'no') == yes ]] || exit 0
+info 'Installing/refreshing household services and enabling LAN/VPN firewall'
 # Minimal Alpine installs may not contain these directories.
 for dir in /usr/local/sbin /usr/local/bin /etc/periodic /etc/periodic/15min; do
   if [[ ! -d "$dir" ]]; then install -d -m 755 "$dir"; fi
@@ -41,7 +41,9 @@ printf 'permit :wheel\n' > /etc/doas.d/edge.conf
 chmod 600 /etc/doas.d/edge.conf
 admin_home=$(awk -F: -v u="$ADMIN_USER" '$1==u{print $6}' /etc/passwd)
 admin_group=$(id -gn "$ADMIN_USER")
-key_url=$(ask 'HTTPS SSH public key URL (blank=keep current keys)' '')
+# Default to the owner's public keys; set EDGE_SSH_KEY_URL="" to keep existing keys only.
+key_url="${EDGE_SSH_KEY_URL-https://github.com/MStoffberg.keys}"
+if [[ -n "$key_url" ]]; then info "Importing SSH public keys from $key_url"; fi
 if [[ -n "$key_url" ]]; then
   [[ "$key_url" == https://* ]] || fail 'HTTPS public key URL required.'
   curl -fsSL --max-time 30 "$key_url" -o "$WORK/keys"
@@ -380,15 +382,43 @@ fi
 info 'Household dashboard'
 cfg=/etc/edge-lite/dashboard.json
 prior(){ if [[ -s "$cfg" ]]; then jq -r "$1 // empty" "$cfg"; fi; }
-HOME_URL=$(ask 'Homelab Home URL (https://...)' "$(prior '.homeUrl')")
-NVR_URL=$(ask 'Local camera/NVR URL (http://...)' "$(prior '.nvrUrl')")
+ask_link(){
+  local label="$1" default="$2" scheme="$3" raw host
+  while :; do
+    raw=$(ask "$label (blank=default, skip=none)" "$default")
+    if [[ -z "$raw" || "$raw" == skip ]]; then return 0; fi
+    if [[ "$raw" != *://* ]]; then
+      # Private IPs, .local names and single-label LAN names use HTTP.
+      host="${raw%%/*}"
+      host="${host%%:*}"
+      if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$host" == *.local || "$host" != *.* ]]; then
+        raw="http://$raw"
+      else
+        raw="$scheme://$raw"
+      fi
+    fi
+    if [[ "$raw" =~ ^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?([/?#][^[:space:]]*)?$ ]]; then
+      printf '%s' "$raw"
+      return 0
+    fi
+    printf 'Enter a valid HTTP(S) URL or hostname, or type skip.\n' >&2
+  done
+}
+default_home=$(prior '.homeUrl')
+HOME_URL=$(ask_link 'Homelab Home URL' "${default_home:-https://stoffberg.xyz}" https)
+NVR_URL=$(ask_link 'Local camera/NVR URL' "$(prior '.nvrUrl')" https)
 default_api=$(prior '.adguardApi')
-AG_URL=$(ask 'Local AdGuard admin API URL' "${default_api:-http://127.0.0.1:3000}")
-AG_URL="${AG_URL:-http://127.0.0.1:3000}"
-# The API is local only; use loopback even when the machine moves.
-[[ "$AG_URL" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || fail 'AdGuard API URL must use http://127.0.0.1:PORT.'
-for url in "$HOME_URL" "$NVR_URL"; do
-  [[ -z "$url" || "$url" =~ ^https?://[^[:space:]]+$ ]] || fail 'Link must be an HTTP(S) URL.'
+while :; do
+  AG_URL=$(ask 'Local AdGuard admin API URL' "${default_api:-http://127.0.0.1:3000}")
+  [[ "$AG_URL" == *://* ]] || AG_URL="http://$AG_URL"
+  if [[ "$AG_URL" =~ ^http://127\.0\.0\.1:([0-9]{1,5})/?$ ]]; then
+    port="${BASH_REMATCH[1]}"
+    if ((10#$port >= 1 && 10#$port <= 65535)); then
+      AG_URL="http://127.0.0.1:$((10#$port))"
+      break
+    fi
+  fi
+  printf 'Use the local loopback URL, for example http://127.0.0.1:3000.\n' >&2
 done
 default_ag_user=admin
 if [[ -s /etc/edge-lite/adguard-auth.json ]]; then default_ag_user=$(jq -r '.username // "admin"' /etc/edge-lite/adguard-auth.json); fi
