@@ -121,6 +121,7 @@ reload_ssh(){
 }
 rollback(){
   # Atomic claim prevents a simultaneous confirmation and timed rollback.
+  if [ "$#" -gt 0 ] && [ "$(cat "$pending" 2>/dev/null || true)" != "$1" ]; then return 0; fi
   if ! mv "$pending" "$state/hardening-rolling-back" 2>/dev/null; then return 0; fi
   cp -p "$backup" "$config"
   rm -f "$confirmed" "$live"
@@ -166,9 +167,11 @@ case "${1:-}" in
       if ! printf '%s\n' "$effective" | grep -Fxq "$rule"; then rm -f "$candidate"; echo "Effective SSH setting mismatch: $rule" >&2; exit 1; fi
     done
     chmod 600 "$candidate"
-    touch "$pending" "$live"
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
+    printf '%s\n' "$token" > "$pending"
+    touch "$live"
     # Arm the independent rollback before changing access.
-    nohup /bin/sh -c 'sleep 300; /usr/local/sbin/edge-harden rollback' </dev/null >> /var/log/edge-harden.log 2>&1 &
+    nohup /bin/sh -c 'sleep 300; /usr/local/sbin/edge-harden rollback "$1"' edge-rollback "$token" </dev/null >> /var/log/edge-harden.log 2>&1 &
     if ! mv "$candidate" "$config" || ! reload_ssh || ! apply_guard; then rollback; exit 1; fi
     echo 'Temporary hardened policy active.'
     echo 'Open a NEW NetBird OpenSSH session using your public key, then run:'
@@ -186,7 +189,7 @@ case "${1:-}" in
     apply_guard
     echo 'Hardening is now persistent.'
     ;;
-  rollback) rollback ;;
+  rollback) shift; rollback "$@" ;;
   disable)
     if [ -e "$pending" ]; then rollback; exit; fi
     [ -e "$confirmed" ] || exit 0
@@ -609,14 +612,16 @@ vpn=false
 if netbird status --json 2>/dev/null | jq -e '.management.connected == true' >/dev/null 2>&1; then vpn=true; fi
 dns=false
 if nslookup example.com 127.0.0.1 >/dev/null 2>&1; then dns=true; fi
+hardened=false
+if [ -e /etc/edge-lite/hardened ] || [ -e /etc/edge-lite/hardening-pending ]; then hardened=true; fi
 sync=false
 if rc-service edge-lite-sync status >/dev/null 2>&1; then sync=true; fi
 uptime=$(cut -d. -f1 /proc/uptime)
 mem=$(awk '/MemTotal:/{t=$2}/MemAvailable:/{a=$2}END{if(t>0)printf "%d",(t-a)*100/t;else print 0}' /proc/meminfo)
 disk=$(df -P / | awk 'END{gsub(/%/,"",$5);print $5}')
-jq -n --slurpfile cfg "$cfg" --slurpfile stats "$work/stats" --arg timestamp "$(date -u +%FT%TZ)" --arg routerIP "$gateway" --argjson router "$router" --argjson vpn "$vpn" --argjson dns "$dns" --argjson sync "$sync" --argjson uptime "$uptime" --argjson mem "$mem" --argjson disk "$disk" '{
+jq -n --slurpfile cfg "$cfg" --slurpfile stats "$work/stats" --arg timestamp "$(date -u +%FT%TZ)" --arg routerIP "$gateway" --argjson router "$router" --argjson vpn "$vpn" --argjson dns "$dns" --argjson sync "$sync" --argjson hardened "$hardened" --argjson uptime "$uptime" --argjson mem "$mem" --argjson disk "$disk" '{
   house:$cfg[0].house,host:$cfg[0].host,homeUrl:$cfg[0].homeUrl,nvrUrl:$cfg[0].nvrUrl,adguardPort:($cfg[0].adguardApi|split(":")|last),
-  timestamp:$timestamp,routerIP:$routerIP,router:$router,vpn:$vpn,dns:$dns,syncRunning:$sync,uptime:$uptime,memory:$mem,disk:$disk,adguard:$stats[0]
+  timestamp:$timestamp,routerIP:$routerIP,router:$router,vpn:$vpn,dns:$dns,syncRunning:$sync,hardened:$hardened,uptime:$uptime,memory:$mem,disk:$disk,adguard:$stats[0]
 }' > "$web/.status.tmp"
 chmod 644 "$web/.status.tmp"
 mv -f "$web/.status.tmp" "$web/status.json"
@@ -660,7 +665,7 @@ async function refresh(){try{
  const r=await fetch('/status.json',{cache:'no-store'});if(!r.ok)throw Error();const s=await r.json();
  if(!s.timestamp||Date.now()-Date.parse(s.timestamp)>120000)throw Error('stale');
  set('house',s.house);set('updated','Updated '+new Date(s.timestamp).toLocaleTimeString());state('online',true,'Node online','Offline');
- link('home',s.homeUrl);link('camera',s.nvrUrl);const ag=new URL(location.href);ag.port=s.adguardPort;ag.pathname='/';ag.search='';ag.hash='';link('adguard',ag.href);
+ link('home',s.homeUrl);link('camera',s.nvrUrl);const ag=new URL(location.href);ag.port=s.adguardPort;ag.pathname='/';ag.search='';ag.hash='';if(!s.hardened || /^100\.(6[4-9]|[789][0-9]|1[01][0-9]|12[0-7])\./.test(location.hostname) || location.hostname.endsWith('.netbird.cloud')){link('adguard',ag.href);}else{el('adguard').hidden=true;}
  state('router',s.router,'Reachable','No ping reply');set('gateway',s.routerIP||'Unknown');
  state('dns',s.dns,'Responding','Unavailable');state('vpn',s.vpn,'Connected','Offline');
  const num=v=>typeof v==='number'?v.toLocaleString():'Unavailable';
