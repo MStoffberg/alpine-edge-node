@@ -2,7 +2,7 @@
 
 ## Quick start — Edge Lite (recommended)
 
-Native Alpine/OpenRC household node with a lightweight family dashboard, AdGuard Home, interactive NetBird enrollment, optional one-way AdGuard sync, SSH and local `.local` discovery.
+Native Alpine/OpenRC household node with a lightweight family dashboard, AdGuard Home, interactive NetBird enrollment, optional one-way AdGuard sync, NetBird SSH and local `.local` discovery.
 
 Run this single command as root on x86_64 Alpine, from an interactive terminal:
 
@@ -10,7 +10,7 @@ Run this single command as root on x86_64 Alpine, from an interactive terminal:
 apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
 ```
 
-Enter the hostname, house name, existing administrator, NetBird setup key, family portal and local NVR links. The dashboard is served at `http://<hostname>.local/`. Installation and firewall activation proceed automatically; GitHub public keys are imported from https://github.com/MStoffberg.keys by default. Set `EDGE_SSH_KEY_URL=''` when running the downloaded script to skip imports. Keep an existing SSH session open and console access available. Back up important data before migration. No Go build or release commit hash is required for Edge Lite.
+Enter the hostname, house name, existing administrator, NetBird setup key, family portal and local NVR links. The dashboard is served at `http://<hostname>.local/`. Remote administration uses NetBird SSH; no GitHub key import or OpenSSH installation is required. Verify `netbird ssh keiki@NETBIRD_IP` and `doas id`, then confirm NetBird-only finalisation. Existing nodes can use `netbird-only.sh` without reinstalling. Keep console access available. Back up important data before migration. No Go build or release commit hash is required for Edge Lite.
 
 See [Edge Lite setup and recovery](EDGE-LITE.md). The installer has not yet been validated on physical hardware; the one-line command checks shell syntax before execution.
 
