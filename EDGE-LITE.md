@@ -82,5 +82,5 @@ The script does not configure BIOS power recovery, router DHCP, NVRs, central ac
 
 The installer asks for the system hostname and a separate family dashboard hostname. For example, keep `angela` and advertise `http://aqilah.local/` through Avahi. This requires mDNS support on the LAN.
 
-After finalisation, LAN clients can use TCP/UDP 53, TCP 80 and UDP 5353, but not SSH or AdGuard administration. Trusted NetBird peers are unrestricted by the edge firewall; NetBird policies still apply. No new forwarded-traffic restrictions are imposed. Physical console access remains available. Reset a NetBird-only node from the physical console, not over the VPN. Keep the node's recovery files private.
+After finalisation, LAN clients can use TCP/UDP 53, TCP 80, TCP 3000 (or the configured AdGuard admin port) and UDP 5353, but not SSH. AdGuard administration remains password-protected. Trusted NetBird peers are unrestricted by the edge firewall; NetBird policies still apply. No new forwarded-traffic restrictions are imposed. Physical console access remains available. Reset a NetBird-only node from the physical console, not over the VPN. Keep the node's recovery files private.
 
