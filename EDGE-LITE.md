@@ -12,15 +12,25 @@ apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubuse
 
 Use an existing administrator account, e.g. `keiki`. Installation and firewall activation proceed automatically. Enter the hostname (e.g. `angela`), house display name, optional NetBird setup key, links to the main household portal and local NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
 
-For a fresh AdGuard installation, the wizard API is temporarily bound to loopback port 3001, with the final admin service on 3000. If automatic configuration fails, the script shows the actual response and listener information and offers an SSH tunnel to finish the wizard. Existing valid AdGuard configuration is kept. The first-run password (if generated successfully) is at `/root/edge-node-secrets/adguard-bootstrap-password`.
+For a fresh AdGuard installation, the wizard API is temporarily bound to loopback port 3001, with the final admin service on 3000. If automatic configuration fails, the script shows the actual response and listener information and offers manual recovery if a temporary OpenSSH recovery server is already available. Existing valid AdGuard configuration is kept. The first-run password (if generated successfully) is at `/root/edge-node-secrets/adguard-bootstrap-password`.
 
-## SSH
+## NetBird-only remote administration
 
-The original installer imported public keys from https://github.com/MStoffberg.keys. The new installer imports these keys automatically by default. To skip key import, run `EDGE_SSH_KEY_URL='' bash /root/setup-lite.sh`. Set `EDGE_SSH_KEY_URL` to another HTTPS public-key URL to override. The matching private key remains on your PC. Existing authorized keys are preserved. Do not disable password/root login until you have verified a separate key-based login.
+New installations do not install OpenSSH or import GitHub keys. NetBird enrollment enables its built-in SSH with identity authentication and direct root login disabled. In the NetBird console, enable SSH on the peer and configure a NetBird SSH policy limited to your administrator identity and the local OS account (e.g. `keiki`). Restrict other peer access to trusted devices.
+
+From Windows:
+
+```powershell
+netbird ssh keiki@NETBIRD_IP
+```
+
+Verify `doas id` returns uid 0. After testing, type NETBIRD in the installer's finalisation prompt. The installer disables any existing OpenSSH/Dropbear services and removes the OpenSSH health check. Existing authorised keys are retained as inactive recovery files. On an already installed node, use the standalone migration instead of reinstalling:
 
 ```sh
-ssh keiki@angela.local
+curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/netbird-only.sh -o /tmp/netbird-only.sh && sh -n /tmp/netbird-only.sh && sh /tmp/netbird-only.sh
 ```
+
+Run as root from a working NetBird SSH session with physical console access available. Migration does not restart or re-enroll NetBird. It checks that NetBird is connected and SSH is enabled before proceeding. Test another session before rebooting. Existing NetBird authentication settings and management policies are not silently changed by the migration.
 
 ## Dashboard
 
@@ -68,16 +78,9 @@ This removes only the edge_input table, not NetBird's tables. Do not leave the n
 
 The script does not configure BIOS power recovery, router DHCP, NVRs, central access policies, full system upgrades or automatic backups beyond its pre-install configuration copies. It has not yet been physically tested on Angela or Loki.
 
-## Family hostname and final security hardening
+## Family hostname and security
 
-The installer asks for the node hostname and a separate family dashboard hostname. For example, keep `angela` as the system name and enter `aqilah` or `aqilah.local` for the dashboard to advertise `http://aqilah.local/` through Avahi. This requires mDNS support on the LAN; arbitrary DNS suffixes are not automatically provisioned.
+The installer asks for the system hostname and a separate family dashboard hostname. For example, keep `angela` and advertise `http://aqilah.local/` through Avahi. This requires mDNS support on the LAN.
 
-After verifying a separate OpenSSH key-based login over NetBird, run as root:
+After finalisation, LAN clients can use TCP/UDP 53, TCP 80 and UDP 5353, but not SSH or AdGuard administration. Trusted NetBird peers are unrestricted by the edge firewall; NetBird policies still apply. No new forwarded-traffic restrictions are imposed. Physical console access remains available. Reset a NetBird-only node from the physical console, not over the VPN. Keep the node's recovery files private.
 
-```sh
-/usr/local/sbin/edge-harden start keiki
-```
-
-Type HARDEN, open a new key-based OpenSSH connection over NetBird, then run `doas /usr/local/sbin/edge-harden confirm` and type CONFIRM within five minutes. Unconfirmed changes roll back automatically (including on reboot). Keep console access and the first SSH session open. Use `edge-harden rollback` for a pending change or `edge-harden disable` to undo confirmed hardening.
-
-The staged policy blocks LAN SSH and AdGuard administration, disables OpenSSH root and password authentication, and keeps LAN DNS, HTTP dashboard and mDNS working. Both edge firewall tables accept all traffic arriving on the NetBird interface, subject to NetBird's access policies and other host rules. Do not grant untrusted devices access through a broad default policy. NetBird's built-in SSH server is separate and is not modified. No forwarding restrictions are added. The local dashboard hides its AdGuard admin link when hardened; remote access uses the NetBird IP. Physical integration testing is still required.
