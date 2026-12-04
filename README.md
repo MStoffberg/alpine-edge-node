@@ -10,7 +10,7 @@ Run this single command as root on x86_64 Alpine, from an interactive terminal:
 apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
 ```
 
-Enter the hostname, house name, existing administrator, optional SSH public key URL, NetBird setup key, family portal and local NVR links. The dashboard is served at `http://<hostname>.local/`. Keep an existing SSH session open and console access available. Back up important data before migration. No Go build or release commit hash is required for Edge Lite.
+Enter the hostname, house name, existing administrator, NetBird setup key, family portal and local NVR links. The dashboard is served at `http://<hostname>.local/`. Installation and firewall activation proceed automatically; GitHub public keys are imported from https://github.com/MStoffberg.keys by default. Set `EDGE_SSH_KEY_URL=''` when running the downloaded script to skip imports. Keep an existing SSH session open and console access available. Back up important data before migration. No Go build or release commit hash is required for Edge Lite.
 
 See [Edge Lite setup and recovery](EDGE-LITE.md). The installer has not yet been validated on physical hardware; the one-line command checks shell syntax before execution.
 
