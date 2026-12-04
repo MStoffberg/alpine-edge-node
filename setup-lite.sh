@@ -12,7 +12,7 @@ WORK=$(mktemp -d /tmp/edge-lite.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-apk add --no-cache curl ca-certificates jq iproute2 openssh doas nftables libcap-setcap bind-tools avahi avahi-tools dbus nginx
+apk add --no-cache curl ca-certificates jq iproute2 openssh doas nftables libcap-setcap libcap-getcap bind-tools avahi avahi-tools dbus nginx
 LAN_IF=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
 LAN_IP=$(ip -4 -o addr show dev "$LAN_IF" scope global | awk 'NR==1{split($4,a,"/");print a[1]}')
 [[ -n "$LAN_IP" ]] || fail 'No LAN IPv4 address.'
@@ -248,6 +248,29 @@ chmod 755 /etc/init.d/edge-firewall
 rc-update add edge-firewall default
 rc-service edge-firewall status >/dev/null 2>&1 || rc-service edge-firewall start
 
+# NetBird's default local resolver can claim port 53 before AdGuard starts.
+# Keep its resolver on a separate port; the setting is saved in its profile.
+NB_DNS_RESOLVER=127.0.0.1:5053
+netbird_owns_dns53(){
+  local listeners
+  listeners=$(ss -Hlntup 'sport = :53' 2>/dev/null || true)
+  [[ "$listeners" == *'"netbird"'* ]]
+}
+if command -v netbird >/dev/null && netbird_owns_dns53; then
+  info 'NetBird currently owns DNS port 53.'
+  printf 'Moving its resolver to %s. This may briefly reconnect NetBird.\n' "$NB_DNS_RESOLVER"
+  printf 'Use a local console or LAN SSH; if connected only through NetBird, reconnect locally before proceeding.\n'
+  [[ $(ask 'Safe to reconfigure NetBird now? (yes/no)' 'no') == yes ]] || fail 'DNS conflict left unchanged. Rerun locally to repair it.'
+  netbird up --dns-resolver-address "$NB_DNS_RESOLVER" || fail 'Could not reconfigure NetBird DNS; existing enrolment preserved.'
+  for _ in $(seq 1 20); do
+    if ! netbird_owns_dns53; then break; fi
+    sleep 1
+  done
+  if netbird_owns_dns53; then
+    fail 'NetBird still holds port 53. From local console or LAN SSH, run: netbird down && netbird up --dns-resolver-address 127.0.0.1:5053; then rerun this installer.'
+  fi
+fi
+
 info 'Checking AdGuard Home executable (not just its path)'
 adguard_target=/opt/adguardhome/AdGuardHome
 adguard_binary_valid() {
@@ -437,8 +460,9 @@ chmod 700 /etc/adguardhome /var/lib/adguard
   -w /var/lib/adguard || fail 'AdGuard configuration validation failed.'
 
 rc-update add adguardhome default >/dev/null 2>&1 || true
-rc-service adguardhome status >/dev/null 2>&1 ||
-  rc-service adguardhome start || fail 'AdGuard failed to start.'
+if ! rc-service adguardhome status >/dev/null 2>&1; then
+  rc-service adguardhome start || fail 'AdGuard failed to start; inspect /var/log/adguardhome.log.'
+fi
 
 info 'Waiting for AdGuard DNS to become ready (up to 45 seconds)'
 adguard_uid="$(id -u adguard)"
@@ -465,7 +489,7 @@ adguard_diagnostics() {
   printf '\nDNS and web listeners:\n'
   ss -lntup 'sport = :53 or sport = :3000 or sport = :3001' || ss -lntup || true
   printf '\nExecutable capabilities:\n'
-  getcap "$adguard_binary" || true
+  if command -v getcap >/dev/null; then getcap "$adguard_binary" || true; fi
   printf '\nRecent service logs (if available):\n'
   if [[ -f /var/log/adguardhome.log ]]; then tail -n 30 /var/log/adguardhome.log; fi
   if command -v logread >/dev/null; then logread 2>/dev/null | grep -i adguard | tail -n 30 || true; fi
@@ -510,9 +534,9 @@ if ! netbird status --json 2>/dev/null | jq -e '.management.connected == true' >
     printf '%s' "$setup_key" > "$WORK/netbird-key"
     unset setup_key
     if netbird up --help | grep -q -- '--setup-key-file'; then
-      netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" || info 'NetBird enrolment failed; retry later.'
+      netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" || info 'NetBird enrolment failed; retry later.'
     else
-      NB_SETUP_KEY="$(cat "$WORK/netbird-key")" netbird up --hostname "$HOSTNAME_SET" || info 'NetBird enrolment failed; retry later.'
+      NB_SETUP_KEY="$(cat "$WORK/netbird-key")" netbird up --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" || info 'NetBird enrolment failed; retry later.'
     fi
     rm -f "$WORK/netbird-key"
   fi
