@@ -7,7 +7,7 @@ umask 077
 echo 'This removes Edge Lite, legacy Edge Dashboard, AdGuard Home, AdGuard sync and NetBird from this node.'
 echo 'Service configurations, keys and data are moved to a private recovery directory.'
 echo 'SSH, administrator accounts, network settings, hostname and Alpine itself are preserved.'
-echo 'Use the local console or LAN SSH, NOT NetBird SSH. NetBird will disconnect.'
+echo 'Use the physical console. On legacy nodes with LAN SSH still enabled, LAN SSH also works. NetBird will disconnect.'
 echo 'Before continuing, change any router DHCP DNS pointing at this node to a working alternative.'
 echo 'If this node uses its own AdGuard for DNS, change its resolver to a working alternative first.'
 printf 'Type RESET to proceed: '
@@ -83,7 +83,7 @@ for path in \
   /etc/init.d/edge-lite-sync /etc/init.d/edge-lite-status /etc/init.d/edge-lite-web \
   /etc/init.d/edge-dashboard /etc/init.d/adguardhome /etc/init.d/edge-firewall \
   /etc/edge-lite /etc/edge-dashboard /etc/edge-node \
-  /usr/local/sbin/edge-harden /usr/local/sbin/edge-lite-firewall /usr/local/sbin/edge-lite-status /usr/local/sbin/edge-lite-loop \
+  /usr/local/sbin/edge-netbird-only /usr/local/sbin/edge-harden /usr/local/sbin/edge-lite-firewall /usr/local/sbin/edge-lite-status /usr/local/sbin/edge-lite-loop \
   /usr/local/bin/edge-dashboard /usr/local/bin/adguardhome-sync \
   /var/www/edge-lite /var/lib/edge-dashboard /var/log/edge-dashboard \
   /var/log/edge-harden.log /var/log/edge-dashboard.log /var/log/edge-dashboard-error.log /var/log/adguardhome.log \
@@ -122,7 +122,7 @@ case "$answer" in
     ;;
 esac
 echo
-echo 'Edge stack removed. SSH and operating system remain installed.'
+echo 'Edge stack removed. Alpine remains installed; any disabled OpenSSH service remains disabled.'
 echo "Private recovery files: $backup"
 echo 'Reboot to clear active edge-specific sysctl values. Verify DNS and SSH first.'
 echo 'NetBird Cloud peer registration, router DNS settings, shared packages, hostname, users, and SSH keys are not reset.'
