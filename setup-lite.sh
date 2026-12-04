@@ -23,7 +23,9 @@ if [[ -s /etc/edge-lite/dashboard.json ]]; then prior_alias=$(jq -r '.localHost 
 LOCAL_HOST=$(ask 'Family dashboard hostname (name or name.local)' "${prior_alias:-$HOSTNAME_SET}")
 LOCAL_HOST="${LOCAL_HOST%.local}"
 [[ "$LOCAL_HOST" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Use a single lowercase hostname, such as aqilah or aqilah.local.'
-HOUSE_NAME=$(ask 'House display name' 'Aqilahs House')
+prior_house=''
+if [[ -s /etc/edge-lite/dashboard.json ]]; then prior_house=$(jq -r '.house // empty' /etc/edge-lite/dashboard.json); fi
+HOUSE_NAME=$(ask 'House display name' "${prior_house:-Aqilahs House}")
 ADMIN_USER=$(ask 'Existing SSH administrator' 'keiki')
 [[ "$HOSTNAME_SET" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Invalid hostname.'
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$ADMIN_USER" != root ]] || fail 'Invalid administrator.'
@@ -93,9 +95,8 @@ apply_guard(){
   fi
   case "$port" in ''|*[!0-9]*) echo 'Invalid AdGuard admin port.' >&2; return 1;; esac
   [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
-  ports="22, 80, 3000"
   adminports="22, 3000"
-  case "$port" in 22|80|3000) ;; *) ports="$ports, $port"; adminports="$adminports, $port";; esac
+  case "$port" in 22|80|3000) ;; *) adminports="$adminports, $port";; esac
   [ "$port" != 80 ] || { echo 'AdGuard admin must not share the public family dashboard port 80.' >&2; return 1; }
   tmp=$(mktemp /run/edge-guard.XXXXXX)
   if nft list table inet "$guard" >/dev/null 2>&1; then echo "delete table inet $guard" > "$tmp"; fi
@@ -106,10 +107,7 @@ table inet $guard {
   iifname "lo" accept
   ct state invalid drop
   ct state established,related accept
-  iifname "wt0" tcp dport { $ports } accept
-  iifname "wt0" ip protocol icmp accept
-  iifname "wt0" meta l4proto ipv6-icmp accept
-  iifname "wt0" drop
+  iifname "wt0" accept comment "NetBird manages trusted peer access"
   iifname != "wt0" tcp dport { $adminports } drop
  }
 }
@@ -229,8 +227,7 @@ table inet edge_input {
   udp dport 51820 accept
   iifname "$iface" ip saddr $subnet tcp dport { 22, 53, 80, 3000 } accept
   iifname "$iface" ip saddr $subnet udp dport { 53, 5353 } accept
-  iifname "wt0" tcp dport { 22, 53, 80, 3000 } accept
-  iifname "wt0" udp dport 53 accept
+  iifname "wt0" accept comment "NetBird manages trusted peer access"
  }
 }
 RULES
@@ -586,6 +583,7 @@ fi
 rm -f "$WORK/adguard-curl.conf"
 jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg localHost "$LOCAL_HOST" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg api "$AG_URL" '{house:$house,host:$host,localHost:$localHost,homeUrl:$home,nvrUrl:$nvr,adguardApi:$api}' > "$cfg"
 chmod 600 "$cfg"
+/usr/local/sbin/edge-harden apply
 
 # A static dashboard and a small collector: no application framework.
 install -d -m 755 /var/www/edge-lite
