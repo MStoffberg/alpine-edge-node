@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Platform integration tests for Alpine/OpenRC edge-dashboard
-# Tests install/update/uninstall/dashboard-only flow, service account, OpenRC service,
-# Avahi service XML, firewall extension, config/secrets, AdGuard DNS rewrite
+# Tests installer/update/uninstall/dashboard-only entry points, OpenRC service,
+# dynamic Avahi management, firewall extension, and AdGuard DNS rewrite helpers.
 
 set -Eeuo pipefail
 
@@ -171,8 +171,9 @@ assert_command_succeeds "bash -n $PROJECT_ROOT/dashboard-only.sh" "dashboard-onl
 # Test 5: OpenRC init script exists
 assert_file_exists "$PROJECT_ROOT/edge-dashboard.initd" "edge-dashboard.initd exists"
 
-# Test 6: Avahi service XML exists
-assert_file_exists "$PROJECT_ROOT/edge-node.service" "edge-node.service (Avahi XML) exists"
+# Test 6: Commit-pinned one-line installer exists and parses as POSIX shell
+assert_file_exists "$PROJECT_ROOT/install-node.sh" "install-node.sh exists"
+assert_command_succeeds "sh -n $PROJECT_ROOT/install-node.sh" "install-node.sh syntax valid"
 
 # Test 7: Firewall extension script exists
 assert_file_exists "$PROJECT_ROOT/enable-firewall-dashboard.sh" "enable-firewall-dashboard.sh exists"
