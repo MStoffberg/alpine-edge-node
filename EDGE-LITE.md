@@ -1,15 +1,13 @@
 # Edge Lite — household node
 
-A simpler alternative to the original Go-based installer. Native Alpine/OpenRC, no Docker or compiler on the node. This branch preserves the original installer and its CI.
+A simpler alternative to the original Go-based installer. Native Alpine/OpenRC, no Docker or compiler on the node. The repository retains the original installer and its CI for legacy deployments.
 
 ## Install or repair
 
 Log in to the Alpine x86_64 node, become root, and keep a working SSH session/console available.
 
 ```sh
-apk add --no-cache bash curl ca-certificates
-curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/edge-lite/setup-lite.sh -o /root/setup-lite.sh
-bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
+apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
 ```
 
 Use an existing administrator account, e.g. `keiki`. Enter the hostname (e.g. `angela`), house display name, optional public SSH-key URL, optional NetBird setup key, links to the main household portal and local NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
