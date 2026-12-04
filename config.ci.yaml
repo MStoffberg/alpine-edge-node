@@ -15,7 +15,7 @@ router:
   auto_detect: true
   monitor_method: "icmp"
   detection_interval: 300
-services: {}
+services: []
 hestoria:
   api_url: ""
 collector_intervals:
