@@ -72,29 +72,26 @@ assert_grep "$INITD" 'command_user="edge-dashboard:edge-dashboard"' 'Runs as edg
 assert_grep "$INITD" 'command_background="yes"' 'Background mode'
 assert_grep "$INITD" 'pidfile=' 'PID file defined'
 assert_grep "$INITD" 'start_pre()' 'Has start_pre validation'
-assert_grep "$INITD" 'config_mode.*!=.*640' 'Validates config mode 0640'
-assert_grep "$INITD" 'config_owner.*!=.*root' 'Validates config owner root'
-assert_grep "$INITD" 'config_group.*!=.*edge-dashboard' 'Validates config group edge-dashboard'
-assert_grep "$INITD" 'secrets_mode.*!=.*600.*&&.*secrets_mode.*!=.*640' 'Validates secrets mode 0600 or 0640'
-assert_grep "$INITD" 'secrets_owner.*!=.*root' 'Validates secrets owner root'
-assert_grep "$INITD" 'secrets_group.*!=.*edge-dashboard.*&&.*secrets_group.*!=.*root' 'Validates secrets group edge-dashboard or root'
-assert_contains "$INITD_CONTENT" 'fail closed' 'Fail-closed config check'
+assert_contains "$INITD_CONTENT" 'root:edge-dashboard:640' 'Validates config and secrets ownership/mode'
+assert_contains "$INITD_CONTENT" 'config.yaml must be root:edge-dashboard mode 0640' 'Rejects unsafe config permissions'
+assert_contains "$INITD_CONTENT" 'secrets.yaml must be root:edge-dashboard mode 0640' 'Rejects unsafe secrets permissions'
+assert_contains "$INITD_CONTENT" 'checkconfig || return 1' 'Fail-closed config check'
 assert_grep "$INITD" 'need net' 'Depends on net'
-assert_grep "$INITD" 'after firewall' 'After firewall'
+assert_grep "$INITD" 'after edge-firewall' 'After canonical firewall service'
 assert_not_contains "$INITD_CONTENT" 'rc-service' 'No rc-service calls in init script'
 assert_not_contains "$INITD_CONTENT" 'iptables' 'No iptables in init script'
-assert_not_contains "$INITD_CONTENT" 'avahi' 'No avahi in init script'
+assert_contains "$INITD_CONTENT" 'after edge-firewall netbird adguardhome avahi-daemon' 'Orders after dependent collectors/discovery'
 
 # Test 3: Avahi service XML
 echo
 echo "--- Avahi Service XML ---"
-AVAHI="$PROJECT_ROOT/edge-node.service"
+AVAHI="$PROJECT_ROOT/enable-discovery.sh"
 AVAHI_CONTENT=$(cat "$AVAHI")
 
-assert_contains "$AVAHI_CONTENT" '_edge-node._tcp.local' 'Correct service type'
-assert_contains "$AVAHI_CONTENT" '<port>8080</port>' 'Default port 8080'
+assert_contains "$AVAHI_CONTENT" '_edge-dashboard._tcp' 'Correct service type'
+assert_contains "$AVAHI_CONTENT" '<port>$PORT</port>' 'Uses configured dashboard port'
 assert_contains "$AVAHI_CONTENT" 'replace-wildcards="yes"' 'Wildcard hostname'
-assert_contains "$AVAHI_CONTENT" 'domain=local' 'TXT record domain=local'
+assert_contains "$AVAHI_CONTENT" 'domain=$domain_xml' 'TXT record uses escaped configured/default domain'
 assert_contains "$AVAHI_CONTENT" 'version=' 'Version TXT record'
 assert_not_contains "$AVAHI_CONTENT" 'wt0' 'No wt0 in Avahi (LAN only)'
 assert_not_contains "$AVAHI_CONTENT" 'docker' 'No docker in Avahi'
@@ -146,9 +143,9 @@ assert_contains "$DISC_CONTENT" '--enable' 'Enable action'
 assert_contains "$DISC_CONTENT" '--disable' 'Disable action'
 assert_contains "$DISC_CONTENT" '/etc/avahi/services/edge-dashboard.service' 'Avahi service path'
 assert_contains "$DISC_CONTENT" 'rc-service avahi-daemon restart' 'Restarts avahi-daemon'
-assert_contains "$DISC_CONTENT" 'enable-firewall-dashboard.sh' 'Delegates mDNS firewall'
+assert_not_contains "$DISC_CONTENT" 'enable-firewall-dashboard.sh' 'Keeps Avahi and firewall ownership separate'
 assert_contains "$DISC_CONTENT" 'allow-interfaces' 'Avahi confinement'
-assert_grep "$DISC" 'auto-detect.*default route' 'Auto-detect LAN interface'
+assert_contains "$DISC_CONTENT" 'discovery.lan_interface required in config' 'Fails closed without LAN interface'
 assert_contains "$DISC_CONTENT" 'dry-run' 'Dry-run support'
 
 # Test 7: Install script behavior
@@ -178,11 +175,11 @@ UNINSTALL_CONTENT=$(cat "$UNINSTALL")
 
 assert_contains "$UNINSTALL_CONTENT" 'rc-service edge-dashboard stop' 'Stops service'
 assert_contains "$UNINSTALL_CONTENT" 'rc-update del' 'Disables OpenRC service'
-assert_grep "$UNINSTALL" 'Preserves.*config' 'Preserves config by default'
+assert_contains "$UNINSTALL_CONTENT" 'Preserved config/secrets' 'Preserves config by default'
 assert_contains "$UNINSTALL_CONTENT" '--purge' 'Purge option for full removal'
 assert_grep "$UNINSTALL" 'AdGuard Home' 'AdGuard untouched'
 assert_grep "$UNINSTALL" 'NetBird' 'NetBird untouched'
-assert_grep "$UNINSTALL" 'Firewall.*unchanged' 'Firewall unchanged'
+assert_contains "$UNINSTALL_CONTENT" 'comment-owned dashboard/mDNS access' 'Removes only owned firewall rules'
 assert_not_contains "$UNINSTALL_CONTENT" 'rm.*adguard' 'No AdGuard removal'
 assert_not_contains "$UNINSTALL_CONTENT" 'rm.*netbird' 'No NetBird removal'
 
