@@ -84,3 +84,23 @@ The installer asks for the system hostname and a separate family dashboard hostn
 
 After finalisation, LAN clients can use TCP/UDP 53, TCP 80, TCP 3000 (or the configured AdGuard admin port) and UDP 5353, but not SSH. AdGuard administration remains password-protected. Trusted NetBird peers are unrestricted by the edge firewall; NetBird policies still apply. No new forwarded-traffic restrictions are imposed. Physical console access remains available. Reset a NetBird-only node from the physical console, not over the VPN. Keep the node's recovery files private.
 
+
+## Optional Silo discovery relay
+
+Run on a working, NetBird-only Edge Lite node as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/silo-discovery.sh -o /tmp/silo-discovery.sh && sh -n /tmp/silo-discovery.sh && sh /tmp/silo-discovery.sh
+```
+
+Provide the central Silo API's IPv4 address and native API port (typically 8090, or 8080 depending on the host-network deployment). The edge node must reach that address through `wt0`; configure a NetBird resource or direct NetBird peer and access policy first. The helper validates the public server identity endpoint, creates an Avahi `_silo._tcp` announcement with the actual server ID, and starts a dedicated HAProxy TCP relay on local port 8090. This preserves Silo's original TLS bytes and key. No central credentials or client VPN are required, but normal Silo authentication still applies. The relay is intentionally limited to the native Silo API, not Jellyfin, Audiobookshelf or other services. It opens TCP 8090 to the node's LAN and uses the existing NetBird access rules. Wi-Fi client isolation or blocked multicast can prevent discovery. The optional relay has not yet been tested on physical hardware.
+
+To remove the module, remove its advertisement, disable its OpenRC service, and reapply the edge firewall:
+
+```sh
+rm -f /etc/avahi/services/edge-silo.service
+rc-service edge-silo-relay stop
+rc-update del edge-silo-relay default
+rm -f /etc/edge-lite/silo-relay.enabled
+/usr/local/sbin/edge-lite-firewall
+```
