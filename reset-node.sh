@@ -51,7 +51,7 @@ stop(){
   rc-update del "$service" default >/dev/null 2>&1 || true
   rc-update del "$service" boot >/dev/null 2>&1 || true
 }
-for service in edge-lite-sync edge-lite-status edge-lite-web edge-dashboard adguardhome netbird; do stop "$service"; done
+for service in edge-silo-relay edge-lite-sync edge-lite-status edge-lite-web edge-dashboard adguardhome netbird; do stop "$service"; done
 # Stop an interrupted AdGuard setup process only when its executable matches.
 if [ -s /run/adguardhome-bootstrap.pid ]; then
   pid=$(cat /run/adguardhome-bootstrap.pid)
@@ -80,7 +80,7 @@ if command -v nft >/dev/null 2>&1 && nft list table inet edge_input >/dev/null 2
 fi
 if command -v nft >/dev/null 2>&1 && nft list table inet edge_admin_guard >/dev/null 2>&1; then nft delete table inet edge_admin_guard; fi
 for path in \
-  /etc/init.d/edge-lite-sync /etc/init.d/edge-lite-status /etc/init.d/edge-lite-web \
+  /etc/init.d/edge-silo-relay /etc/init.d/edge-lite-sync /etc/init.d/edge-lite-status /etc/init.d/edge-lite-web \
   /etc/init.d/edge-dashboard /etc/init.d/adguardhome /etc/init.d/edge-firewall \
   /etc/edge-lite /etc/edge-dashboard /etc/edge-node \
   /usr/local/sbin/edge-netbird-only /usr/local/sbin/edge-harden /usr/local/sbin/edge-lite-firewall /usr/local/sbin/edge-lite-status /usr/local/sbin/edge-lite-loop \
@@ -91,7 +91,7 @@ for path in \
   /opt/adguardhome /etc/adguardhome /var/lib/adguard \
   /etc/netbird /var/lib/netbird /var/log/netbird \
   /etc/sysctl.d/90-edge-node.conf /etc/sysctl.d/91-edge-netbird.conf /etc/sysctl.d/90-edge-dashboard.conf \
-  /etc/avahi/services/edge-dashboard.service /etc/avahi/avahi-daemon.conf.d/edge-dashboard.conf \
+  /etc/avahi/services/edge-silo.service /etc/avahi/services/edge-dashboard.service /etc/avahi/avahi-daemon.conf.d/edge-dashboard.conf \
   /root/edge-node-secrets /root/edge-node-provisioner /root/edge-lite-backups /root/setup-lite.sh; do
   save "$path"
 done
