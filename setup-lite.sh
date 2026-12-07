@@ -69,6 +69,10 @@ if [ -s /etc/edge-lite/dashboard.json ]; then
        fi ;;
   esac
 fi
+# Optional Silo LAN relay (native API only).
+if [ -f /etc/edge-lite/silo-relay.enabled ]; then
+  case ", $lan_ports, " in *", 8090, "*) ;; *) lan_ports="$lan_ports, 8090";; esac
+fi
 tmp=$(mktemp /run/edge-lite-nft.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 if nft list table inet edge_input >/dev/null 2>&1; then echo 'delete table inet edge_input' > "$tmp"; fi
@@ -764,6 +768,10 @@ if [ -s /etc/edge-lite/dashboard.json ]; then
          lan_ports="$lan_ports, $admin_port"
        fi ;;
   esac
+fi
+# Optional Silo LAN relay (native API only).
+if [ -f /etc/edge-lite/silo-relay.enabled ]; then
+  case ", $lan_ports, " in *", 8090, "*) ;; *) lan_ports="$lan_ports, 8090";; esac
 fi
 tmp=$(mktemp /run/edge-lite-nft.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
