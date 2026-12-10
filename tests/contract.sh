@@ -184,19 +184,13 @@ test_node_dns() {
 }
 check 'host resolver is pinned, persists through reruns, and preserves DHCP address settings' test_node_dns
 
-# Listener readiness alone is insufficient. Reject upstream failure, an empty
-# response, and typical blocking answers, even when dig exits successfully.
 # shellcheck disable=SC1090
 source <(sed -n '/^dns_has_answer(){/,/^}/p' setup-lite.sh)
 no_dns_answer() { ! dns_has_answer "$1"; }
-check 'AdGuard DNS accepts an actual IPv4 answer' dns_has_answer  "$pass" "$fail"
-(( fail == 0 ))
-;; ->>HEADER<<- status: NOERROR, id: 9\nexample.com. 300 IN A 192.0.2.10'
+check 'AdGuard DNS accepts an actual IPv4 answer' dns_has_answer $';; ->>HEADER<<- status: NOERROR, id: 9\nexample.com. 300 IN A 192.0.2.10'
 check 'AdGuard DNS rejects SERVFAIL' no_dns_answer ';; ->>HEADER<<- status: SERVFAIL, id: 9'
 check 'AdGuard DNS rejects an empty NOERROR reply' no_dns_answer ';; ->>HEADER<<- status: NOERROR, id: 9'
-check 'AdGuard DNS rejects a blocked response' no_dns_answer  "$pass" "$fail"
-(( fail == 0 ))
-;; ->>HEADER<<- status: NOERROR, id: 9\nexample.com. 300 IN A 0.0.0.0'
+check 'AdGuard DNS rejects a blocked response' no_dns_answer $';; ->>HEADER<<- status: NOERROR, id: 9\nexample.com. 300 IN A 0.0.0.0'
 
 printf '\n%d passed; %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
