@@ -1,6 +1,71 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# shellcheck shell=bash
 # Native Alpine household edge appliance. Run from a terminal as root.
 # --repair-netbird applies the managed NetBird settings from the console or LAN.
+
+# This part also runs with BusyBox before Bash and the packages are available.
+configure_host_dns() (
+  set -eu
+  etc_dir="$1"
+  backup_dir="$2"
+  work=$(mktemp -d "$etc_dir/.edge-lite-dns.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+
+  install_dns_file() {
+    staged="$1"
+    destination="$2"
+    backup_name="$3"
+    if [ ! -L "$destination" ] && [ -f "$destination" ] && cmp -s "$staged" "$destination"; then
+      return
+    fi
+    if { [ -e "$destination" ] || [ -L "$destination" ]; } &&
+       [ ! -e "$backup_dir/$backup_name" ] && [ ! -L "$backup_dir/$backup_name" ]; then
+      cp -a "$destination" "$backup_dir/$backup_name"
+    fi
+    [ ! -d "$destination" ] || { printf 'Expected a DNS file at %s\n' "$destination" >&2; exit 1; }
+    chmod 644 "$staged"
+    mv -f "$staged" "$destination"
+  }
+
+  printf '# Managed by Edge Lite\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$work/resolv.conf"
+  if [ -f "$etc_dir/udhcpc/udhcpc.conf" ]; then
+    awk '!/^[[:space:]]*(export[[:space:]]+)?RESOLV_CONF=/' "$etc_dir/udhcpc/udhcpc.conf" > "$work/udhcpc.conf"
+  fi
+  printf 'RESOLV_CONF=no\n' >> "$work/udhcpc.conf"
+  if [ -f "$etc_dir/dhcpcd.conf" ]; then
+    # Keep the directive global, above interface and profile declarations.
+    {
+      printf 'nohook resolv.conf\n'
+      awk '$0 != "nohook resolv.conf"' "$etc_dir/dhcpcd.conf"
+    } > "$work/dhcpcd.conf"
+  fi
+
+  mkdir -p "$etc_dir/udhcpc"
+  install_dns_file "$work/resolv.conf" "$etc_dir/resolv.conf" resolv.conf
+  install_dns_file "$work/udhcpc.conf" "$etc_dir/udhcpc/udhcpc.conf" udhcpc.conf
+  if [ -f "$work/dhcpcd.conf" ]; then
+    install_dns_file "$work/dhcpcd.conf" "$etc_dir/dhcpcd.conf" dhcpcd.conf
+  fi
+)
+
+if [ -z "${BASH_VERSION:-}" ]; then
+  set -eu
+  [ "$(id -u)" = 0 ] && [ -f /etc/alpine-release ] && [ "$(uname -m)" = x86_64 ] ||
+    { printf '%s\n' 'Run as root on x86_64 Alpine.' >&2; exit 1; }
+  [ -r /dev/tty ] || { printf '%s\n' 'An interactive terminal is required.' >&2; exit 1; }
+  case "${1:-}" in
+    ''|--repair-netbird) [ "$#" -le 1 ] || exit 2 ;;
+    *) printf '%s\n' 'Usage: sh setup-lite.sh [--repair-netbird]' >&2; exit 2 ;;
+  esac
+  if ! command -v bash >/dev/null 2>&1; then
+    install -d -m 700 /root/edge-lite-backups
+    dns_backup=$(mktemp -d /root/edge-lite-backups/dns-bootstrap.XXXXXX)
+    configure_host_dns /etc "$dns_backup"
+    apk add --no-cache bash
+  fi
+  exec bash "$0" "$@"
+fi
+
 set -Eeuo pipefail
 umask 077
 info(){ printf '\n[edge] %s\n' "$*"; }
@@ -28,6 +93,10 @@ WORK=$(mktemp -d /tmp/edge-lite.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+install -d -m 700 /etc/edge-lite /root/edge-lite-backups
+BACKUP=$(mktemp -d /root/edge-lite-backups/run.XXXXXX)
+info 'Setting node DNS to Cloudflare 1.1.1.1 and Google 8.8.8.8'
+configure_host_dns /etc "$BACKUP"
 apk add --no-cache curl ca-certificates jq iproute2 doas nftables libcap-setcap libcap-getcap bind-tools avahi avahi-tools dbus nginx
 LAN_IF=$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
 LAN_IP=$(ip -4 -o addr show dev "$LAN_IF" scope global | awk 'NR==1{split($4,a,"/");print a[1]}')
@@ -62,8 +131,6 @@ info 'Installing/refreshing household services and enabling LAN/VPN firewall'
 for dir in /usr/local/sbin /usr/local/bin /etc/periodic /etc/periodic/15min; do
   if [[ ! -d "$dir" ]]; then install -d -m 755 "$dir"; fi
 done
-install -d -m 700 /etc/edge-lite /root/edge-lite-backups
-BACKUP=$(mktemp -d /root/edge-lite-backups/run.XXXXXX)
 for file in /etc/hostname /etc/edge-lite /etc/edge-node /etc/edge-dashboard /etc/init.d/edge-firewall /usr/local/sbin/edge-lite-firewall /etc/doas.d/edge.conf /etc/adguardhome/AdGuardHome.yaml /etc/avahi/avahi-daemon.conf; do
   if [[ -e "$file" ]]; then cp -a "$file" "$BACKUP/"; fi
 done
@@ -171,7 +238,7 @@ rc-update add netbird default
 rc-service netbird status >/dev/null 2>&1 || rc-service netbird start
 
 netbird_flags=(
-  --dns-resolver-address 127.0.0.1:5053
+  --disable-dns --dns-resolver-address 127.0.0.1:5053
   --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false
   --allow-remote-jobs --disable-auto-connect=false
   --block-inbound=false --block-lan-access=false
@@ -200,7 +267,7 @@ wait_for_netbird(){
 enrol_netbird(){
   local setup_key
   setup_key=$(secret 'NetBird setup key (blank to defer)')
-  [[ -n "$setup_key" ]] || { info 'NetBird enrolment deferred.'; return 0; }
+  [[ -n "$setup_key" ]] || { info 'NetBird enrolment deferred. Use the console to bring this profile online later.'; return 0; }
   printf '%s' "$setup_key" > "$WORK/netbird-key"
   unset setup_key
   if ! timeout 90 env -u NB_SETUP_KEY netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" "${netbird_flags[@]}"; then
@@ -219,6 +286,8 @@ repair_netbird(){
   [[ "$answer" == REPAIR ]] || { info 'NetBird profile repair deferred.'; return 0; }
   # In v0.81.5, up returns "Already connected" before applying flags.
   timeout 20 netbird down || fail 'Could not stop the NetBird connection cleanly.'
+  # NetBird can restore the resolver state saved before the tunnel started.
+  configure_host_dns /etc "$BACKUP"
   timeout 90 env -u NB_SETUP_KEY -u NB_SETUP_KEY_FILE netbird up "${netbird_flags[@]}" --no-browser ||
     fail 'NetBird did not reconnect. Keep the console or LAN session open and inspect netbird status.'
   after=$(wait_for_netbird) || fail 'NetBird did not return to management after applying settings.'
@@ -228,25 +297,27 @@ repair_netbird(){
   info 'NetBird reconnected with the same peer identity.'
 }
 
-nb_state=$(netbird_snapshot) || fail 'Cannot read NetBird daemon status; check the OpenRC service.'
-if jq -e '.management.connected == true' <<< "$nb_state" >/dev/null; then
-  if $REPAIR_NETBIRD; then repair_netbird "$nb_state"; fi
-elif $REPAIR_NETBIRD; then
-  fail 'Reconnect the existing NetBird profile first. Repair does not enrol a replacement.'
-elif ! $netbird_preinstalled; then
-  enrol_netbird
-else
-  info 'Existing NetBird profile is offline. No enrolment attempted.'
-  if [[ $(ask 'Was NetBird installed but never enrolled on this node? Type NEW to enrol it' 'no') == NEW ]]; then
-    jq -e '.daemonStatus == "NeedsLogin" or .daemonStatus == "LoginFailed"' <<< "$nb_state" >/dev/null ||
-      fail 'The daemon is not awaiting a fresh login. Check the active profile.'
+reconcile_netbird(){
+  local nb_state
+  nb_state=$(netbird_snapshot) || fail 'Cannot read NetBird daemon status; check the OpenRC service.'
+  if jq -e '.management.connected == true' <<< "$nb_state" >/dev/null; then
+    if $REPAIR_NETBIRD; then repair_netbird "$nb_state"; fi
+  elif $REPAIR_NETBIRD; then
+    fail 'Reconnect the existing NetBird profile first. Repair does not enrol a replacement.'
+  elif ! $netbird_preinstalled; then
     enrol_netbird
+  else
+    info 'Existing NetBird installation is offline. Its profile and registration were preserved.'
   fi
-fi
+}
+reconcile_netbird
 if netbird_owns_dns53; then
   fail 'NetBird still owns port 53. Run setup-lite.sh --repair-netbird from the console or LAN before repairing AdGuard.'
 fi
 nb_state=$(netbird_snapshot) || fail 'Cannot read NetBird status after setup.'
+if ! awk '$1=="nameserver"{print $2}' /etc/resolv.conf | cmp -s - <(printf '1.1.1.1\n8.8.8.8\n'); then
+  info 'Another service took over system DNS. If NetBird manages DNS here, apply --repair-netbird from the console or LAN.'
+fi
 if jq -e '.management.connected and .sshServer.enabled' <<< "$nb_state" >/dev/null; then
   info 'NetBird SSH is listening. JWT authentication still needs a separate real login test.'
 else
