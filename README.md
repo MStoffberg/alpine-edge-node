@@ -7,7 +7,7 @@ Native Alpine/OpenRC household node with a lightweight family dashboard, AdGuard
 Run this single command as root on x86_64 Alpine, from an interactive terminal:
 
 ```sh
-apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
+apk add --no-cache curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && sh /root/setup-lite.sh
 ```
 
 Enter the hostname, house name, administrator, NetBird setup key, family portal and private router/NVR links. The installer can create the administrator on fresh installs. The dashboard is served at `http://<hostname>.local/`. Remote administration uses NetBird SSH; no GitHub key import or OpenSSH installation is required. Verify `netbird ssh keiki@NETBIRD_IP` and `doas id`, then confirm NetBird-only finalisation. Existing nodes can use `netbird-only.sh` without reinstalling. Keep console access available. Back up important data before migration. No Go build or release commit hash is required for Edge Lite.
