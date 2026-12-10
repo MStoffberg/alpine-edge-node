@@ -71,7 +71,9 @@ check 'authorized key list installs each key in a nonstandard home' bash -c 'gre
 
 # Load only the pure LAN target validator from the one-file installer.
 # Mock route lookup so the test cannot send traffic or change system routes.
+# shellcheck disable=SC2034
 LAN_IF=eth0
+# shellcheck disable=SC2329
 ip() {
   case "$4" in
     192.168.1.1|192.168.1.40|10.0.0.22) printf '%s dev eth0 src 192.168.1.2\n' "$4" ;;
@@ -100,11 +102,17 @@ new_peer='{"netbirdIp":"100.119.1.9/16","publicKey":"fixture-key"}'
 reconnected_peer="$initial_peer"
 approval=no
 calls="$tmp/netbird-calls"
+# shellcheck disable=SC2034
 netbird_flags=(--allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false)
+# shellcheck disable=SC2329
 ask() { printf '%s' "$approval"; }
+# shellcheck disable=SC2329
 info() { :; }
+# shellcheck disable=SC2329
 fail() { exit 1; }
+# shellcheck disable=SC2329
 timeout() { printf '%s\n' "$*" >> "$calls"; }
+# shellcheck disable=SC2329
 wait_for_netbird() { printf '%s\n' "$reconnected_peer"; }
 repair_without_approval() {
   : > "$calls"
