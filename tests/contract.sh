@@ -202,8 +202,8 @@ test_adguard_probe_address() {
   grep -Fq 'probe_adguard_dns "$LAN_IP" +notcp' setup-lite.sh &&
     grep -Fq 'probe_adguard_dns "$LAN_IP" +tcp' setup-lite.sh &&
     grep -Fq 'nslookup example.com "$lan_ip"' setup-lite.sh &&
-    [[ $(probe_adguard_dns 192.168.101.143 +notcp) == '-r @192.168.101.143 example.com A +notcp +time=6 +tries=1 +noall +comments +answer' ]] &&
-    [[ $(probe_adguard_dns 192.168.101.143 +tcp) == '-r @192.168.101.143 example.com A +tcp +time=6 +tries=1 +noall +comments +answer' ]]
+    [[ $(probe_adguard_dns 192.168.50.23 +notcp) == '-r @192.168.50.23 example.com A +notcp +time=6 +tries=1 +noall +comments +answer' ]] &&
+    [[ $(probe_adguard_dns 192.168.50.23 +tcp) == '-r @192.168.50.23 example.com A +tcp +time=6 +tries=1 +noall +comments +answer' ]]
 }
 check 'installer and dashboard check AdGuard on the household LAN address' test_adguard_probe_address
 unset -f dig
