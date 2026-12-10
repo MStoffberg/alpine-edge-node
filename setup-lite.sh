@@ -569,14 +569,36 @@ if [[ "$ready" != 1 ]]; then
   adguard_diagnostics
   fail 'AdGuard did not open both TCP and UDP port 53 as its service account.'
 fi
-dns_result="$(dig @127.0.0.1 example.com A +time=3 +tries=2 2>&1 || true)"
-if [[ "$dns_result" != *"status: NOERROR"* ]]; then
-  adguard_diagnostics
-  fail 'AdGuard owns port 53 but the local DNS lookup failed. Check upstream DNS and the bind address.'
-fi
-info 'AdGuard DNS verified on TCP/UDP 53'
-install -o adguard -g adguard -m 600 /dev/null /var/lib/adguard/.edge-bootstrap-complete
+dns_has_answer(){
+  local result="$1"
+  [[ "$result" == *"status: NOERROR,"* ]] || return 1
+  awk '$3 == "IN" && $4 == "A" && $5 != "0.0.0.0" && $5 !~ /^127\./ {ok=1}
+       END {exit !ok}' <<< "$result"
+}
 
+# A listener can become ready before an encrypted upstream completes bootstrap.
+# Capture DNS replies so the administrator can tell SERVFAIL from a timeout.
+DNS_READY=false
+for attempt in 1 2 3; do
+  dns_udp=$(dig -r @127.0.0.1 example.com A +notcp +time=6 +tries=1 +noall +comments +answer 2>&1 || true)
+  dns_tcp=$(dig -r @127.0.0.1 example.com A +tcp +time=6 +tries=1 +noall +comments +answer 2>&1 || true)
+  if dns_has_answer "$dns_udp" && dns_has_answer "$dns_tcp"; then
+    DNS_READY=true
+    break
+  fi
+  if (( attempt < 3 )); then sleep 2; fi
+done
+if $DNS_READY; then
+  info 'AdGuard answered DNS queries over UDP and TCP'
+  install -o adguard -g adguard -m 600 /dev/null /var/lib/adguard/.edge-bootstrap-complete
+else
+  printf '\nAdGuard UDP reply:\n%s\nAdGuard TCP reply:\n%s\n' "$dns_udp" "$dns_tcp" >&2
+  for resolver in 1.1.1.1 8.8.8.8; do
+    printf '\nDirect DNS reply from %s:\n' "$resolver" >&2
+    dig -r "@$resolver" example.com A +time=3 +tries=1 +noall +comments +answer >&2 || true
+  done
+  info 'AdGuard DNS is unverified. Continuing with the dashboard so the node stays manageable.'
+fi
 
 # Dashboard configuration; secrets remain outside the web root.
 info 'Household dashboard'
@@ -1048,6 +1070,9 @@ echo 'Old authorized_keys are preserved but no OpenSSH server is listening.'
 echo 'Test a second NetBird SSH connection and doas id before rebooting.'
 NETBIRD_ONLY
 chmod 755 /usr/local/sbin/edge-netbird-only
+if ! $DNS_READY; then
+  fail 'Dashboard installed, but AdGuard DNS did not pass the query check. Keep staging access and do not point client DHCP at this node yet.'
+fi
 if [[ ! -e /etc/edge-lite/netbird-only ]]; then
   info 'Test NetBird SSH and doas id from another terminal before finalising access.'
   if ! /usr/local/sbin/edge-netbird-only; then
