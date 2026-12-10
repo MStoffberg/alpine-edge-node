@@ -8,7 +8,7 @@ ok() { printf 'ok - %s\n' "$1"; pass=$((pass+1)); }
 not_ok() { printf 'not ok - %s\n' "$1"; fail=$((fail+1)); }
 check() { local name=$1; shift; if "$@"; then ok "$name"; else not_ok "$name"; fi; }
 
-scripts=(bootstrap.sh configure-netbird.sh finalize-ssh.sh enable-firewall.sh provision.sh lib/edge-lib.sh)
+scripts=(setup-lite.sh netbird-only.sh update-ui.sh bootstrap.sh configure-netbird.sh finalize-ssh.sh enable-firewall.sh provision.sh lib/edge-lib.sh)
 for script in "${scripts[@]}"; do
   check "$script has valid Bash syntax" bash -n "$script"
 done
@@ -68,6 +68,63 @@ check 'authorized key append preserves existing entry' grep -Fxq 'ssh-ed25519 AA
 check 'authorized key append deduplicates new entry' bash -c '[[ $(grep -Fxc "$1" "$2") -eq 1 ]]' _ "$new_key" "$tmp/custom-home/.ssh/authorized_keys"
 # shellcheck disable=SC2016
 check 'authorized key list installs each key in a nonstandard home' bash -c 'grep -Fxq "ssh-ed25519 AAAAsecond second@host" "$1" && grep -Fxq "ssh-rsa AAAAthird third@host" "$1"' _ "$tmp/custom-home/.ssh/authorized_keys"
+
+# Load only the pure LAN target validator from the one-file installer.
+# Mock route lookup so the test cannot send traffic or change system routes.
+LAN_IF=eth0
+ip() {
+  case "$4" in
+    192.168.1.1|192.168.1.40|10.0.0.22) printf '%s dev eth0 src 192.168.1.2\n' "$4" ;;
+    192.168.1.2) printf 'local %s dev lo src 192.168.1.2\n' "$4" ;;
+    *) printf '%s via 192.168.1.1 dev eth0 src 192.168.1.2\n' "$4" ;;
+  esac
+}
+# shellcheck disable=SC1090
+source <(sed -n '/^private_lan_url(){/,/^}/p' setup-lite.sh)
+invalid_lan_target() { ! private_lan_url "$1"; }
+check 'router private address on the LAN is allowed' private_lan_url 'https://192.168.1.1/'
+check 'NVR address with explicit port is allowed' private_lan_url 'http://192.168.1.40:8080/live'
+check 'public camera URL is rejected' invalid_lan_target 'https://8.8.8.8/'
+check 'URL credentials are rejected' invalid_lan_target 'http://admin@192.168.1.1/'
+check 'out-of-range port is rejected' invalid_lan_target 'https://192.168.1.40:65536/'
+check 'local service is rejected as a route target' invalid_lan_target 'http://192.168.1.2/'
+check 'off-link destination is rejected' invalid_lan_target 'http://192.168.5.60/'
+unset -f ip
+
+# Exercise the repair path without touching a daemon. Check the operator gate,
+# invocation of the in-place repair, and identity verification after reconnect.
+# shellcheck disable=SC1090
+source <(sed -n '/^repair_netbird(){/,/^}/p' setup-lite.sh)
+initial_peer='{"netbirdIp":"100.119.1.8/16","publicKey":"fixture-key"}'
+new_peer='{"netbirdIp":"100.119.1.9/16","publicKey":"fixture-key"}'
+reconnected_peer="$initial_peer"
+approval=no
+calls="$tmp/netbird-calls"
+netbird_flags=(--allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false)
+ask() { printf '%s' "$approval"; }
+info() { :; }
+fail() { exit 1; }
+timeout() { printf '%s\n' "$*" >> "$calls"; }
+wait_for_netbird() { printf '%s\n' "$reconnected_peer"; }
+repair_without_approval() {
+  : > "$calls"
+  repair_netbird "$initial_peer" >/dev/null && [[ ! -s "$calls" ]]
+}
+repair_with_approval() {
+  approval=REPAIR
+  : > "$calls"
+  repair_netbird "$initial_peer" >/dev/null &&
+    grep -Fxq '20 netbird down' "$calls" &&
+    grep -Fxq '90 env -u NB_SETUP_KEY -u NB_SETUP_KEY_FILE netbird up --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false --no-browser' "$calls"
+}
+repair_changed_identity_rejected() {
+  reconnected_peer="$new_peer"
+  if (repair_netbird "$initial_peer" >/dev/null); then return 1; fi
+}
+check 'existing peer remains connected without repair approval' repair_without_approval
+check 'repair uses existing credentials with JWT and root lockdown' repair_with_approval
+check 'repair rejects changed peer identity' repair_changed_identity_rejected
+unset -f ask info fail timeout wait_for_netbird
 
 printf '\n%d passed; %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
