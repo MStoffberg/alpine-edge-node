@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Native Alpine household edge appliance. Run from a terminal as root.
+# --repair-netbird applies the managed NetBird settings from the console or LAN.
 set -Eeuo pipefail
 umask 077
 info(){ printf '\n[edge] %s\n' "$*"; }
@@ -8,6 +9,21 @@ ask(){ local answer; printf '%s [%s]: ' "$1" "$2" >&2; read -r answer </dev/tty;
 secret(){ local answer; printf '%s: ' "$1" >&2; read -rs answer </dev/tty; printf '\n' >&2; printf '%s' "$answer"; }
 [[ $(id -u) == 0 && -f /etc/alpine-release && $(uname -m) == x86_64 ]] || fail 'Run as root on x86_64 Alpine.'
 [[ -r /dev/tty ]] || fail 'An interactive terminal is required.'
+REPAIR_NETBIRD=false
+case "${1:-}" in
+  '') ;;
+  --repair-netbird) REPAIR_NETBIRD=true ;;
+  *) fail 'Usage: bash setup-lite.sh [--repair-netbird]' ;;
+esac
+(( $# <= 1 )) || fail 'Usage: bash setup-lite.sh [--repair-netbird]'
+# SSH metadata can be removed by privilege escalation. Always require a local
+# access confirmation immediately before reconnecting an existing profile.
+if $REPAIR_NETBIRD && [[ "${SSH_CONNECTION:-}" =~ ^100\.([0-9]+)\. ]]; then
+  octet="${BASH_REMATCH[1]}"
+  if (( 10#$octet >= 64 && 10#$octet <= 127 )); then
+    fail 'Run --repair-netbird from the console or LAN SSH.'
+  fi
+fi
 WORK=$(mktemp -d /tmp/edge-lite.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
@@ -26,10 +42,20 @@ LOCAL_HOST="${LOCAL_HOST%.local}"
 prior_house=''
 if [[ -s /etc/edge-lite/dashboard.json ]]; then prior_house=$(jq -r '.house // empty' /etc/edge-lite/dashboard.json); fi
 HOUSE_NAME=$(ask 'House display name' "${prior_house:-Aqilahs House}")
-ADMIN_USER=$(ask 'Existing NetBird SSH administrator' 'keiki')
+prior_admin=''
+if [[ -s /etc/edge-lite/dashboard.json ]]; then prior_admin=$(jq -r '.adminUser // empty' /etc/edge-lite/dashboard.json); fi
+ADMIN_USER=$(ask 'NetBird SSH administrator' "${prior_admin:-keiki}")
 [[ "$HOSTNAME_SET" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail 'Invalid hostname.'
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$ADMIN_USER" != root ]] || fail 'Invalid administrator.'
-id "$ADMIN_USER" >/dev/null 2>&1 || fail "Create user first: adduser $ADMIN_USER"
+if ! id "$ADMIN_USER" >/dev/null 2>&1; then
+  info "Creating $ADMIN_USER. Set its local console/doas password when prompted."
+  adduser "$ADMIN_USER" </dev/tty
+fi
+admin_shell=$(awk -F: -v user="$ADMIN_USER" '$1 == user {print $7}' /etc/passwd)
+case "$admin_shell" in
+  ''|*/nologin|*/false) fail "Give $ADMIN_USER a login shell before using NetBird SSH." ;;
+esac
+[[ -x "$admin_shell" ]] || fail "The login shell for $ADMIN_USER is missing."
 printf 'LAN: %s (%s). Keep this SSH session open and have console access.\n' "$LAN_IP" "$LAN_IF"
 info 'Installing/refreshing household services and enabling LAN/VPN firewall'
 # Minimal Alpine installs may not contain these directories.
@@ -38,14 +64,13 @@ for dir in /usr/local/sbin /usr/local/bin /etc/periodic /etc/periodic/15min; do
 done
 install -d -m 700 /etc/edge-lite /root/edge-lite-backups
 BACKUP=$(mktemp -d /root/edge-lite-backups/run.XXXXXX)
-for file in /etc/hostname /etc/edge-lite /etc/edge-node /etc/edge-dashboard /etc/init.d/edge-firewall /etc/adguardhome/AdGuardHome.yaml /etc/avahi/avahi-daemon.conf; do
+for file in /etc/hostname /etc/edge-lite /etc/edge-node /etc/edge-dashboard /etc/init.d/edge-firewall /usr/local/sbin/edge-lite-firewall /etc/doas.d/edge.conf /etc/adguardhome/AdGuardHome.yaml /etc/avahi/avahi-daemon.conf; do
   if [[ -e "$file" ]]; then cp -a "$file" "$BACKUP/"; fi
 done
 hostname "$HOSTNAME_SET"
 printf '%s\n' "$HOSTNAME_SET" > /etc/hostname
-addgroup "$ADMIN_USER" wheel 2>/dev/null || true
 install -d -m 755 /etc/doas.d
-printf 'permit :wheel\n' > /etc/doas.d/edge.conf
+printf 'permit %s as root\n' "$ADMIN_USER" > /etc/doas.d/edge.conf
 chmod 600 /etc/doas.d/edge.conf
 # Bootstrap the firewall without installing or starting OpenSSH.
 cat > /usr/local/sbin/edge-lite-firewall <<'FIREWALL'
@@ -57,7 +82,7 @@ case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
 case "$subnet" in *[!0-9./]*|'') exit 1;; esac
 lan_ports="53, 80, 3000"
 # Preserve existing OpenSSH access until the owner has tested NetBird SSH.
-if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
+if [ ! -e /etc/edge-lite/netbird-only ] && { [ -e /etc/init.d/sshd ] || [ -e /etc/init.d/dropbear ]; }; then
   lan_ports="22, 53, 80, 3000"
 fi
 if [ -s /etc/edge-lite/dashboard.json ]; then
@@ -109,27 +134,123 @@ chmod 755 /etc/init.d/edge-firewall
 rc-update add edge-firewall default
 rc-service edge-firewall status >/dev/null 2>&1 || rc-service edge-firewall start
 
-# NetBird's default local resolver can claim port 53 before AdGuard starts.
-# Keep its resolver on a separate port; the setting is saved in its profile.
-NB_DNS_RESOLVER=127.0.0.1:5053
+# Start a clock service when the installer finds no running NTP daemon.
+# JWT validation depends on Alpine's clock, even when the tunnel works.
+if ! pidof chronyd ntpd openntpd >/dev/null 2>&1; then
+  info 'Enabling time synchronization'
+  if apk add --no-cache chrony chrony-openrc &&
+     rc-update add chronyd default &&
+     rc-service chronyd start; then
+    :
+  else
+    info 'Could not start chronyd. Verify system time before testing SSH.'
+  fi
+fi
+
+# Get NetBird onto its separate resolver port before starting AdGuard.
+info 'NetBird'
+netbird_preinstalled=false
+if command -v netbird >/dev/null || [[ -e /etc/init.d/netbird || -d /etc/netbird || -d /var/lib/netbird ]]; then
+  netbird_preinstalled=true
+fi
+if ! command -v netbird >/dev/null || [[ ! -e /etc/init.d/netbird ]]; then
+  branch="v$(cut -d. -f1,2 /etc/alpine-release)"
+  main=$(awk -v b="$branch" '$0 ~ "^https?://.*/" b "/main/?$" {sub(/\/$/,"");print;exit}' /etc/apk/repositories)
+  [[ -n "$main" ]] || fail 'Enable the matching Alpine community repository manually.'
+  community="${main%/main}/community"
+  if ! grep -Fxq "$community" /etc/apk/repositories; then
+    cp -p /etc/apk/repositories "$BACKUP/repositories"
+    printf '%s\n' "$community" >> /etc/apk/repositories
+  fi
+  apk add --no-cache netbird netbird-openrc
+fi
+install -d -m 755 /etc/sysctl.d
+printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/91-edge-netbird.conf
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+rc-update add netbird default
+rc-service netbird status >/dev/null 2>&1 || rc-service netbird start
+
+netbird_flags=(
+  --dns-resolver-address 127.0.0.1:5053
+  --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false
+  --allow-remote-jobs --disable-auto-connect=false
+  --block-inbound=false --block-lan-access=false
+  --disable-firewall=false --disable-server-routes=false
+)
 netbird_owns_dns53(){
   local listeners
   listeners=$(ss -Hlntup 'sport = :53' 2>/dev/null || true)
   [[ "$listeners" == *'"netbird"'* ]]
 }
-if command -v netbird >/dev/null && netbird_owns_dns53; then
-  info 'NetBird currently owns DNS port 53.'
-  printf 'Moving its resolver to %s. This may briefly reconnect NetBird.\n' "$NB_DNS_RESOLVER"
-  printf 'Use a local console or LAN SSH; if connected only through NetBird, reconnect locally before proceeding.\n'
-  [[ $(ask 'Safe to reconfigure NetBird now? (yes/no)' 'no') == yes ]] || fail 'DNS conflict left unchanged. Rerun locally to repair it.'
-  netbird up --dns-resolver-address "$NB_DNS_RESOLVER" --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false || fail 'Could not reconfigure NetBird DNS; existing enrolment preserved.'
-  for _ in $(seq 1 20); do
-    if ! netbird_owns_dns53; then break; fi
+netbird_snapshot(){
+  timeout 10 netbird status --json | jq -ce 'select(type == "object" and has("daemonStatus"))'
+}
+wait_for_netbird(){
+  local attempt state
+  for ((attempt=0; attempt<30; attempt++)); do
+    if state=$(netbird_snapshot 2>/dev/null) &&
+       jq -e '.management.connected and (.netbirdIp | length > 0)' <<< "$state" >/dev/null; then
+      printf '%s\n' "$state"
+      return 0
+    fi
     sleep 1
   done
-  if netbird_owns_dns53; then
-    fail 'NetBird still holds port 53. From local console or LAN SSH, run: netbird down && netbird up --dns-resolver-address 127.0.0.1:5053 --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false; then rerun this installer.'
+  return 1
+}
+enrol_netbird(){
+  local setup_key
+  setup_key=$(secret 'NetBird setup key (blank to defer)')
+  [[ -n "$setup_key" ]] || { info 'NetBird enrolment deferred.'; return 0; }
+  printf '%s' "$setup_key" > "$WORK/netbird-key"
+  unset setup_key
+  if ! timeout 90 env -u NB_SETUP_KEY netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" "${netbird_flags[@]}"; then
+    info 'NetBird enrolment did not complete. Verify the setup key and management connection.'
   fi
+  rm -f "$WORK/netbird-key"
+}
+repair_netbird(){
+  local previous="$1" after previous_ip previous_key answer
+  previous_ip=$(jq -r '.netbirdIp // empty' <<< "$previous")
+  previous_key=$(jq -r '.publicKey // empty' <<< "$previous")
+  [[ -n "$previous_ip" && -n "$previous_key" ]] ||
+    fail 'The current peer identity could not be read. Resolve management connectivity first.'
+  printf 'NetBird will reconnect with the existing profile. Continue only from a console or working LAN SSH.\n'
+  answer=$(ask 'Type REPAIR to reconnect this peer' 'no')
+  [[ "$answer" == REPAIR ]] || { info 'NetBird profile repair deferred.'; return 0; }
+  # In v0.81.5, up returns "Already connected" before applying flags.
+  timeout 20 netbird down || fail 'Could not stop the NetBird connection cleanly.'
+  timeout 90 env -u NB_SETUP_KEY -u NB_SETUP_KEY_FILE netbird up "${netbird_flags[@]}" --no-browser ||
+    fail 'NetBird did not reconnect. Keep the console or LAN session open and inspect netbird status.'
+  after=$(wait_for_netbird) || fail 'NetBird did not return to management after applying settings.'
+  jq -e --arg ip "$previous_ip" --arg key "$previous_key" '
+    .netbirdIp == $ip and .publicKey == $key' <<< "$after" >/dev/null ||
+    fail 'NetBird peer identity changed unexpectedly. Inspect the active profile from the console.'
+  info 'NetBird reconnected with the same peer identity.'
+}
+
+nb_state=$(netbird_snapshot) || fail 'Cannot read NetBird daemon status; check the OpenRC service.'
+if jq -e '.management.connected == true' <<< "$nb_state" >/dev/null; then
+  if $REPAIR_NETBIRD; then repair_netbird "$nb_state"; fi
+elif $REPAIR_NETBIRD; then
+  fail 'Reconnect the existing NetBird profile first. Repair does not enrol a replacement.'
+elif ! $netbird_preinstalled; then
+  enrol_netbird
+else
+  info 'Existing NetBird profile is offline. No enrolment attempted.'
+  if [[ $(ask 'Was NetBird installed but never enrolled on this node? Type NEW to enrol it' 'no') == NEW ]]; then
+    jq -e '.daemonStatus == "NeedsLogin" or .daemonStatus == "LoginFailed"' <<< "$nb_state" >/dev/null ||
+      fail 'The daemon is not awaiting a fresh login. Check the active profile.'
+    enrol_netbird
+  fi
+fi
+if netbird_owns_dns53; then
+  fail 'NetBird still owns port 53. Run setup-lite.sh --repair-netbird from the console or LAN before repairing AdGuard.'
+fi
+nb_state=$(netbird_snapshot) || fail 'Cannot read NetBird status after setup.'
+if jq -e '.management.connected and .sshServer.enabled' <<< "$nb_state" >/dev/null; then
+  info 'NetBird SSH is listening. JWT authentication still needs a separate real login test.'
+else
+  info 'NetBird SSH is not ready. Check the peer SSH setting, the NetBird SSH policy, and --repair-netbird.'
 fi
 
 info 'Checking AdGuard Home executable (not just its path)'
@@ -386,42 +507,6 @@ info 'AdGuard DNS verified on TCP/UDP 53'
 install -o adguard -g adguard -m 600 /dev/null /var/lib/adguard/.edge-bootstrap-complete
 
 
-# NetBird: use the matching Alpine repository, never mix branches.
-info 'NetBird'
-if ! command -v netbird >/dev/null || [[ ! -e /etc/init.d/netbird ]]; then
-  branch="v$(cut -d. -f1,2 /etc/alpine-release)"
-  main=$(awk -v b="$branch" '$0 ~ "^https?://.*/" b "/main$" {print;exit}' /etc/apk/repositories)
-  [[ -n "$main" ]] || fail 'Enable the matching Alpine community repository manually.'
-  community="${main%/main}/community"
-  if ! grep -Fxq "$community" /etc/apk/repositories; then
-    cp -p /etc/apk/repositories "$BACKUP/repositories"
-    printf '%s\n' "$community" >> /etc/apk/repositories
-  fi
-  apk add --no-cache netbird netbird-openrc
-fi
-mkdir -p /etc/sysctl.d
-printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/91-edge-netbird.conf
-sysctl -w net.ipv4.ip_forward=1 >/dev/null
-rc-update add netbird default
-rc-service netbird status >/dev/null 2>&1 || rc-service netbird start
-if ! netbird status --json 2>/dev/null | jq -e '.management.connected == true' >/dev/null; then
-  setup_key=$(secret 'NetBird setup key (blank to skip)')
-  if [[ -n "$setup_key" ]]; then
-    printf '%s' "$setup_key" > "$WORK/netbird-key"
-    unset setup_key
-    if netbird up --help | grep -q -- '--setup-key-file'; then
-      netbird up --setup-key-file "$WORK/netbird-key" --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false || info 'NetBird enrolment failed; retry later.'
-    else
-      NB_SETUP_KEY="$(cat "$WORK/netbird-key")" netbird up --hostname "$HOSTNAME_SET" --dns-resolver-address "$NB_DNS_RESOLVER" --allow-server-ssh --disable-ssh-auth=false --enable-ssh-root=false || info 'NetBird enrolment failed; retry later.'
-    fi
-    rm -f "$WORK/netbird-key"
-  fi
-fi
-
-if ! netbird status 2>/dev/null | sed "s/$(printf '\033')\[[0-9;]*[[:alpha:]]//g" | grep -Eiq '^[[:space:]]*SSH Server:[[:space:]]*Enabled([[:space:]]|$)'; then
-  info 'NetBird SSH is not verified. Enable it in the peer settings and from the physical console if required.'
-fi
-
 # Dashboard configuration; secrets remain outside the web root.
 info 'Household dashboard'
 cfg=/etc/edge-lite/dashboard.json
@@ -450,7 +535,41 @@ ask_link(){
 }
 default_home=$(prior '.homeUrl')
 HOME_URL=$(ask_link 'Homelab Home URL' "${default_home:-https://stoffberg.xyz}" https)
-NVR_URL=$(ask_link 'Local camera/NVR URL' "$(prior '.nvrUrl')" https)
+# Accept only concrete IPv4 LAN resource targets. The browser device must
+# receive the matching /32 via NetBird before opening either shortcut.
+private_lan_url(){
+  local url="$1" ip port route
+  [[ "$url" =~ ^https?://([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})(:([0-9]{1,5}))?(/[A-Za-z0-9._~/%+-]*)?$ ]] || return 1
+  ip="${BASH_REMATCH[1]}"
+  port="${BASH_REMATCH[3]}"
+  if [[ -n "$port" ]] && (( 10#$port < 1 || 10#$port > 65535 )); then return 1; fi
+  awk -F. 'NF != 4 {exit 1}
+    {for(i=1;i<=4;i++) if($i>255 || ($i ~ /^0/ && length($i)>1)) exit 1}
+    !($1 == 10 || ($1 == 172 && $2 >= 16 && $2 <= 31) || ($1 == 192 && $2 == 168)) {exit 1}' <<< "$ip" || return 1
+  route=$(ip -4 route get "$ip" 2>/dev/null) || return 1
+  [[ " $route " == *" dev $LAN_IF "* && " $route " != *" via "* ]]
+}
+ask_lan_resource(){
+  local label="$1" default="$2" url
+  if [[ -n "$default" ]] && ! private_lan_url "$default"; then
+    printf 'Previous %s URL is outside the current LAN; enter the new address or skip.\n' "$label" >&2
+    default=''
+  fi
+  while :; do
+    url=$(ask_link "$label private URL (access via NetBird)" "$default" http)
+    [[ -n "$url" ]] || return 0
+    if private_lan_url "$url"; then printf '%s' "$url"; return 0; fi
+    printf 'Use the device IPv4 address on this LAN, e.g. http://192.168.1.40:8080 (no credentials).\n' >&2
+  done
+}
+gateway=$(ip -4 route show default dev "$LAN_IF" | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="via"){print $(i+1);exit}}')
+default_router=$(prior '.routerUrl')
+# Migrate old dashboards, which did not have a persisted router URL.
+if { [[ ! -s "$cfg" ]] || ! jq -e 'has("routerUrl")' "$cfg" >/dev/null; } && [[ -n "$gateway" ]]; then
+  default_router="http://$gateway/"
+fi
+ROUTER_URL=$(ask_lan_resource 'Router administration' "$default_router")
+NVR_URL=$(ask_lan_resource 'Camera/NVR' "$(prior '.nvrUrl')")
 default_api=$(prior '.adguardApi')
 while :; do
   AG_URL=$(ask 'Local AdGuard admin API URL' "${default_api:-http://127.0.0.1:3000}")
@@ -485,7 +604,7 @@ if ! curl -fsS --max-time 5 -K "$WORK/adguard-curl.conf" "$AG_URL/control/stats"
   info 'AdGuard stats authentication failed; dashboard will show unavailable. Rerun to correct credentials before configuring sync.'
 fi
 rm -f "$WORK/adguard-curl.conf"
-jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg localHost "$LOCAL_HOST" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg api "$AG_URL" '{house:$house,host:$host,localHost:$localHost,homeUrl:$home,nvrUrl:$nvr,adguardApi:$api}' > "$cfg"
+jq -n --arg house "$HOUSE_NAME" --arg host "$HOSTNAME_SET" --arg localHost "$LOCAL_HOST" --arg home "$HOME_URL" --arg nvr "$NVR_URL" --arg router "$ROUTER_URL" --arg admin "$ADMIN_USER" --arg api "$AG_URL" '{house:$house,host:$host,localHost:$localHost,homeUrl:$home,nvrUrl:$nvr,routerUrl:$router,adminUser:$admin,adguardApi:$api}' > "$cfg"
 chmod 600 "$cfg"
 
 # A static dashboard and a small collector: no application framework.
@@ -521,7 +640,7 @@ uptime=$(cut -d. -f1 /proc/uptime)
 mem=$(awk '/MemTotal:/{t=$2}/MemAvailable:/{a=$2}END{if(t>0)printf "%d",(t-a)*100/t;else print 0}' /proc/meminfo)
 disk=$(df -P / | awk 'END{gsub(/%/,"",$5);print $5}')
 jq -n --slurpfile cfg "$cfg" --slurpfile stats "$work/stats" --arg timestamp "$(date -u +%FT%TZ)" --arg routerIP "$gateway" --argjson router "$router" --argjson vpn "$vpn" --argjson dns "$dns" --argjson sync "$sync" --argjson hardened "$hardened" --argjson uptime "$uptime" --argjson mem "$mem" --argjson disk "$disk" '{
-  house:$cfg[0].house,host:$cfg[0].host,homeUrl:$cfg[0].homeUrl,nvrUrl:$cfg[0].nvrUrl,adguardPort:($cfg[0].adguardApi|split(":")|last),
+  house:$cfg[0].house,host:$cfg[0].host,homeUrl:$cfg[0].homeUrl,nvrUrl:$cfg[0].nvrUrl,routerUrl:$cfg[0].routerUrl,adguardPort:($cfg[0].adguardApi|split(":")|last),
   timestamp:$timestamp,routerIP:$routerIP,router:$router,vpn:$vpn,dns:$dns,syncRunning:$sync,hardened:$hardened,uptime:$uptime,memory:$mem,disk:$disk,adguard:$stats[0]
 }' > "$web/.status.tmp"
 chmod 644 "$web/.status.tmp"
@@ -611,15 +730,24 @@ function online(ok,label){set('onlineText',label);el('online').classList.toggle(
 function number(n){return Number.isFinite(n)?n.toLocaleString():'—';}
 function percent(id,bar,n){const valid=Number.isFinite(n)&&n>=0&&n<=100;set(id,valid?Math.round(n)+'%':'—');el(bar).value=valid?n:0;}
 function uptime(n){if(!Number.isFinite(n))return '—';const d=Math.floor(n/86400),h=Math.floor(n%86400/3600),m=Math.floor(n%3600/60);return d?d+'d '+h+'h':h?h+'h '+m+'m':m+'m';}
+function privateResource(value) {
+ if (typeof value !== 'string' || !/^https?:\/\/(?:\d{1,3}\.){3}\d{1,3}(?=[:/]|$)/.test(value)) return null;
+ try {
+  const url = new URL(value);
+  const [first, second] = url.hostname.split('.').map(Number);
+  const isPrivate = first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+  return isPrivate && !url.username && !url.password ? url.href : null;
+ } catch { return null; }
+}
 const isVPN=/^100\.(6[4-9]|[789][0-9]|1[01][0-9]|12[0-7])\./.test(location.hostname)||location.hostname.endsWith('.netbird.cloud');
 async function refresh(){try{
  const r=await fetch('/status.json',{cache:'no-store'});if(!r.ok)throw Error();const s=await r.json();
  const age=Date.now()-Date.parse(s.timestamp);if(!Number.isFinite(age)||age>120000||age< -120000)throw Error();
  set('house',s.house||'Welcome home');document.title=(s.house||'Home')+' · Home network';set('updated','Last updated '+new Date(s.timestamp).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}));online(true,'Online');
- link('home',s.homeUrl);link('camera',s.nvrUrl);
+ link('home',s.homeUrl);link('camera',isVPN&&s.vpn===true?privateResource(s.nvrUrl):null);
  const ag=new URL(location.href);ag.port=s.adguardPort;ag.pathname='/';ag.search='';ag.hash='';
  link('adguard',ag.href);
- link('routerLink',/^(\d{1,3}\.){3}\d{1,3}$/.test(s.routerIP||'')?'http://'+s.routerIP+'/':null);
+ link('routerLink',isVPN&&s.vpn===true?privateResource(s.routerUrl):null);
  link('netbirdLink','https://app.netbird.io/');
  el('noLinks').hidden=Array.from(document.querySelectorAll('.shortcut')).some(a=>!a.hidden);
  state('router',s.router,'Reachable','No ping reply');set('gateway',s.routerIP||'Unknown');state('dns',s.dns,'Responding','Unavailable');state('vpn',s.vpn,'Connected','Offline');
@@ -695,7 +823,9 @@ rc-update add avahi-daemon default
 rc-service avahi-daemon restart
 curl -fsS --max-time 5 "http://$LAN_IP/" >/dev/null || fail 'Dashboard HTTP check failed.'
 printf '\nReady: http://%s.local/ or http://%s/\nBackups: %s\n' "$LOCAL_HOST" "$LAN_IP" "$BACKUP"
-printf 'Remote administration: netbird ssh %s@NETBIRD_IP\n' "$ADMIN_USER"
+printf 'Remote administration: netbird ssh --no-cache %s@NETBIRD_IP\n' "$ADMIN_USER"
+printf 'In NetBird Networks, configure a /32 resource for each private target below and limit access to the required source groups and ports.\n'
+printf 'Router: %s\nCamera/NVR: %s\n' "${ROUTER_URL:-skipped}" "${NVR_URL:-skipped}"
 printf 'Reserve an IP on the destination router, reboot after moving, test DNS, and only then change DHCP DNS. NetBird access policies are configured in the management console.\n'
 # Low-frequency restart checks, with no reboot loops or package upgrades.
 cat > /etc/periodic/15min/edge-lite-health <<'HEALTH'
@@ -757,7 +887,7 @@ case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
 case "$subnet" in *[!0-9./]*|'') exit 1;; esac
 lan_ports="53, 80, 3000"
 # Preserve existing OpenSSH access until the owner has tested NetBird SSH.
-if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
+if [ ! -e /etc/edge-lite/netbird-only ] && { [ -e /etc/init.d/sshd ] || [ -e /etc/init.d/dropbear ]; }; then
   lan_ports="22, 53, 80, 3000"
 fi
 if [ -s /etc/edge-lite/dashboard.json ]; then
