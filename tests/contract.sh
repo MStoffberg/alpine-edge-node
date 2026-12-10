@@ -199,6 +199,8 @@ source <(sed -n '/^probe_adguard_dns(){/,/^}/p' setup-lite.sh)
 # shellcheck disable=SC2329
 dig() { printf '%s\n' "$*"; }
 test_adguard_probe_address() {
+  # These are literal patterns checked against the installer source.
+  # shellcheck disable=SC2016
   grep -Fq 'probe_adguard_dns "$LAN_IP" +notcp' setup-lite.sh &&
     grep -Fq 'probe_adguard_dns "$LAN_IP" +tcp' setup-lite.sh &&
     grep -Fq 'nslookup example.com "$lan_ip"' setup-lite.sh &&
