@@ -192,5 +192,21 @@ check 'AdGuard DNS rejects SERVFAIL' no_dns_answer ';; ->>HEADER<<- status: SERV
 check 'AdGuard DNS rejects an empty NOERROR reply' no_dns_answer ';; ->>HEADER<<- status: NOERROR, id: 9'
 check 'AdGuard DNS rejects a blocked response' no_dns_answer $';; ->>HEADER<<- status: NOERROR, id: 9\nexample.com. 300 IN A 0.0.0.0'
 
+# NetBird can redirect loopback DNS. Match the installer calls and use a mocked
+# dig so no real queries are sent by the contract tests.
+# shellcheck disable=SC1090
+source <(sed -n '/^probe_adguard_dns(){/,/^}/p' setup-lite.sh)
+# shellcheck disable=SC2329
+dig() { printf '%s\n' "$*"; }
+test_adguard_probe_address() {
+  grep -Fq 'probe_adguard_dns "$LAN_IP" +notcp' setup-lite.sh &&
+    grep -Fq 'probe_adguard_dns "$LAN_IP" +tcp' setup-lite.sh &&
+    grep -Fq 'nslookup example.com "$lan_ip"' setup-lite.sh &&
+    [[ $(probe_adguard_dns 192.168.101.143 +notcp) == '-r @192.168.101.143 example.com A +notcp +time=6 +tries=1 +noall +comments +answer' ]] &&
+    [[ $(probe_adguard_dns 192.168.101.143 +tcp) == '-r @192.168.101.143 example.com A +tcp +time=6 +tries=1 +noall +comments +answer' ]]
+}
+check 'installer and dashboard check AdGuard on the household LAN address' test_adguard_probe_address
+unset -f dig
+
 printf '\n%d passed; %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
