@@ -70,15 +70,24 @@ function online(ok,label){set('onlineText',label);el('online').classList.toggle(
 function number(n){return Number.isFinite(n)?n.toLocaleString():'—';}
 function percent(id,bar,n){const valid=Number.isFinite(n)&&n>=0&&n<=100;set(id,valid?Math.round(n)+'%':'—');el(bar).value=valid?n:0;}
 function uptime(n){if(!Number.isFinite(n))return '—';const d=Math.floor(n/86400),h=Math.floor(n%86400/3600),m=Math.floor(n%3600/60);return d?d+'d '+h+'h':h?h+'h '+m+'m':m+'m';}
+function privateResource(value) {
+ if (typeof value !== 'string' || !/^https?:\/\/(?:\d{1,3}\.){3}\d{1,3}(?=[:/]|$)/.test(value)) return null;
+ try {
+  const url = new URL(value);
+  const [first, second] = url.hostname.split('.').map(Number);
+  const isPrivate = first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+  return isPrivate && !url.username && !url.password ? url.href : null;
+ } catch { return null; }
+}
 const isVPN=/^100\.(6[4-9]|[789][0-9]|1[01][0-9]|12[0-7])\./.test(location.hostname)||location.hostname.endsWith('.netbird.cloud');
 async function refresh(){try{
  const r=await fetch('/status.json',{cache:'no-store'});if(!r.ok)throw Error();const s=await r.json();
  const age=Date.now()-Date.parse(s.timestamp);if(!Number.isFinite(age)||age>120000||age< -120000)throw Error();
  set('house',s.house||'Welcome home');document.title=(s.house||'Home')+' · Home network';set('updated','Last updated '+new Date(s.timestamp).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}));online(true,'Online');
- link('home',s.homeUrl);link('camera',s.nvrUrl);
+ link('home',s.homeUrl);link('camera',isVPN&&s.vpn===true?privateResource(s.nvrUrl):null);
  const ag=new URL(location.href);ag.port=s.adguardPort;ag.pathname='/';ag.search='';ag.hash='';
  link('adguard',ag.href);
- link('routerLink',/^(\d{1,3}\.){3}\d{1,3}$/.test(s.routerIP||'')?'http://'+s.routerIP+'/':null);
+ link('routerLink',isVPN&&s.vpn===true?privateResource(s.routerUrl):null);
  link('netbirdLink','https://app.netbird.io/');
  el('noLinks').hidden=Array.from(document.querySelectorAll('.shortcut')).some(a=>!a.hidden);
  state('router',s.router,'Reachable','No ping reply');set('gateway',s.routerIP||'Unknown');state('dns',s.dns,'Responding','Unavailable');state('vpn',s.vpn,'Connected','Offline');

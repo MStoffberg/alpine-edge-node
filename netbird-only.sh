@@ -42,7 +42,7 @@ case "$iface" in *[!a-zA-Z0-9_.-]*|'') exit 1;; esac
 case "$subnet" in *[!0-9./]*|'') exit 1;; esac
 lan_ports="53, 80, 3000"
 # Preserve existing OpenSSH access until the owner has tested NetBird SSH.
-if [ ! -e /etc/edge-lite/netbird-only ] && [ -e /etc/init.d/sshd ]; then
+if [ ! -e /etc/edge-lite/netbird-only ] && { [ -e /etc/init.d/sshd ] || [ -e /etc/init.d/dropbear ]; }; then
   lan_ports="22, 53, 80, 3000"
 fi
 if [ -s /etc/edge-lite/dashboard.json ]; then

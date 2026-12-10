@@ -7,21 +7,31 @@ A simpler alternative to the original Go-based installer. Native Alpine/OpenRC, 
 Log in to the Alpine x86_64 node, become root, and keep a working SSH session/console available.
 
 ```sh
-apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
+apk add --no-cache curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && sh /root/setup-lite.sh
 ```
 
-Use an existing administrator account, e.g. `keiki`. Installation and firewall activation proceed automatically. Enter the hostname (e.g. `angela`), house display name, optional NetBird setup key, links to the main household portal and local NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
+Use the existing administrator account, e.g. `keiki`. On a fresh host the installer creates it if missing and prompts for its local console and `doas` password. Installation and firewall activation proceed automatically. Enter the hostname (e.g. `angela`), house display name, optional NetBird setup key, links to the main household portal, private router and NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
 
 For a fresh AdGuard installation, the wizard API is temporarily bound to loopback port 3001, with the final admin service on 3000. If automatic configuration fails, the script shows the actual response and listener information and offers manual recovery if a temporary OpenSSH recovery server is already available. Existing valid AdGuard configuration is kept. The first-run password (if generated successfully) is at `/root/edge-node-secrets/adguard-bootstrap-password`.
 
 ## NetBird-only remote administration
 
-New installations do not install OpenSSH or import GitHub keys. NetBird enrollment enables its built-in SSH with identity authentication and direct root login disabled. In the NetBird console, enable SSH on the peer and configure a NetBird SSH policy limited to your administrator identity and the local OS account (e.g. `keiki`). Restrict other peer access to trusted devices.
+New installations use NetBird's built-in SSH with JWT authentication, root login disabled, time synchronization and Remote Jobs enabled for debug bundles. The Alpine host uses Cloudflare `1.1.1.1` and Google `8.8.8.8` before the installer fetches packages. DHCP still supplies the address and gateway. The installer ignores DHCP-provided DNS with Alpine's default `udhcpc` and sets the equivalent hook policy when `dhcpcd.conf` exists. If `dhcpcd` is already running, the new policy takes effect the next time its daemon starts. The NetBird profile leaves the host resolver alone with `--disable-dns`, so use NetBird IPs for private services this node contacts. AdGuard's upstream resolvers and DHCP settings are separate. If the node cannot resolve GitHub for the initial download, copy in `setup-lite.sh` from a working machine and run `sh /root/setup-lite.sh`; the local copy can set DNS before installing Bash. Treat debug bundles as sensitive.
+
+In **NetBird → Access Control → Policies**, use **NetBird SSH**, source your administrator group and destination this node. Choose **Limited Access** and map your group to the local account `keiki`. Confirm the person signing in with SSO is in that source group and that the target peer has SSH enabled. Review any **Default** all-to-all policy for access to other peer services before handoff.
+
+Existing nodes keep their active NetBird connection on a normal rerun. Only an initial install without NetBird state prompts for a setup key. If you skipped enrolment or installed NetBird separately, complete enrolment locally and rerun setup. To apply the secure NetBird profile settings on an existing connected node, use a local console or verified LAN SSH on that node and run:
+
+```sh
+bash /root/setup-lite.sh --repair-netbird
+```
+
+Type `REPAIR` at the reconnect prompt. The installer applies the flags to the existing profile and checks that the same NetBird IP and WireGuard public key return. Expect a short tunnel interruption. Use this on the spare during staging. Leave a deployed routing peer connected until its replacement has passed acceptance.
 
 From Windows:
 
 ```powershell
-netbird ssh keiki@NETBIRD_IP
+netbird ssh --no-cache keiki@NETBIRD_IP
 ```
 
 Verify `doas id` returns uid 0. After testing, type NETBIRD in the installer's finalisation prompt. The installer disables any existing OpenSSH/Dropbear services and removes the OpenSSH health check. Existing authorised keys are retained as inactive recovery files. On an already installed node, use the standalone migration instead of reinstalling:
@@ -30,11 +40,11 @@ Verify `doas id` returns uid 0. After testing, type NETBIRD in the installer's f
 curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/netbird-only.sh -o /tmp/netbird-only.sh && sh -n /tmp/netbird-only.sh && sh /tmp/netbird-only.sh
 ```
 
-Run as root from a working NetBird SSH session with physical console access available. Migration does not restart or re-enroll NetBird. It checks that NetBird is connected and SSH is enabled before proceeding. Test another session before rebooting. Existing NetBird authentication settings and management policies are not silently changed by the migration.
+Run as root from a working NetBird SSH session with physical console access available. Migration does not restart or re-enroll NetBird. It checks that NetBird is connected and SSH is enabled before proceeding. Test another session before rebooting. The migration helper only retires the legacy SSH services. Apply the profile settings and dashboard policy separately.
 
 ## Dashboard
 
-Open `http://angela.local/` or the LAN IPv4 address. Family members receive local links, aggregate DNS stats, router reachability, VPN state, memory/disk/uptime. The camera link opens the local NVR's own interface; no video proxy or recording service is installed. A sync-service indicator reports service status, not confirmed sync success. No passwords or setup keys are included in the static files.
+Open `http://angela.local/` or the LAN IPv4 address. Family members receive local links, aggregate DNS stats, router reachability, VPN state, memory/disk/uptime. The camera and router shortcuts appear when you open the dashboard through its NetBird address. They open private resource URLs directly. Configure and verify the NetBird routes below before using them. A sync-service indicator reports service status, not confirmed sync success. No passwords or setup keys are included in the static files.
 
 Bare hostnames are accepted; public domains default to HTTPS and IP addresses and `.local` hosts default to HTTP. Enter `skip` to omit a link. The dashboard is served by a dedicated nginx worker, and a shell collector refreshes a small JSON file every 30 seconds. No Go build, frontend framework or dashboard API service is required. OpenRC and a 15-minute health check restart stopped services.
 
@@ -46,11 +56,21 @@ The main AdGuard HTTP(S) endpoint must be reachable at a stable direct NetBird I
 
 When both AdGuard instances are initialized and their credentials work, select pull-sync. The installer downloads the checksum-pinned adguardhome-sync v0.10.2 binary and runs it at startup and every 15 minutes. It copies blocklists, allowlists, user rules and blocked services only. DHCP, TLS, clients, DNS access lists, upstream settings and rewrites stay local. Do not configure a second central sync job to manage the same replica simultaneously. To defer sync, answer no; rerun later. The family dashboard works without the sync service.
 
+## Camera and router access through NetBird
+
+1. Reserve stable IPv4 addresses for the router and camera/NVR. In **Network Routing → Networks**, create a separate Network for the house and select this node as the routing peer. Keep **Masquerade** enabled.
+2. Add one IPv4 **/32 resource per device** and use separate resource groups for router and camera access. Skip the camera entry if only an NVR needs to be reached. Keep public port forwards and WAN administration disabled.
+3. Allow the admin group to reach only the router's management port. Give the permitted camera or playback group only the documented NVR/camera ports. Test actual playback. If the recorder supports RTSP over TCP, this avoids opening a separate dynamic UDP media range. Add cameras by fixed IP or hostname if multicast discovery stays on the house LAN.
+4. Verify from an authorized NetBird device **outside the house LAN** that the two routes are selected and TCP connects to the expected devices. On Windows, check each route with `Find-NetRoute -RemoteIPAddress <resource-ip>`. It must select the NetBird path. Check router login with an admin, actual camera playback, access denied from an unauthorized peer, and no access from an offsite client with NetBird disconnected. Checking dashboard shortcuts or ping alone does not prove routing or authorization.
+5. Give the two houses distinct LAN ranges where possible. If both routers use the same IP, select only the intended house's overlapping route on the client and verify the result before entering router credentials. Simultaneous access to identical destinations requires distinct addressing.
+
 ## Moving to another house
 
 Reserve the node's address on the destination router. Reboot after moving. The dashboard listens on IPv4 and the edge firewall derives the current LAN subnet on each start; the LAN interface used by Avahi should remain the same (rerun setup if it changes). Verify DNS and NetBird before pointing DHCP clients at AdGuard. No Internet port forwarding is needed.
 
 ## Files and recovery
+
+Test AdGuard on the node's LAN IPv4 address. NetBird may redirect DNS addressed to `127.0.0.1:53` to its resolver on port `5053`. The Edge Lite installer and dashboard check the LAN address so this redirect does not report a healthy AdGuard instance as unavailable.
 
 - /etc/edge-lite/dashboard.json — non-secret household links and settings
 - /etc/edge-lite/adguard-auth.json — local API credentials, root only
@@ -63,7 +83,9 @@ Reserve the node's address on the destination router. Reboot after moving. The d
 ```sh
 rc-status
 netbird status
-nslookup example.com 127.0.0.1
+LAN_IP=192.168.50.23  # Replace with the node's LAN IPv4 address.
+dig "@$LAN_IP" example.com A
+dig "@$LAN_IP" example.com A +tcp
 curl -fsS http://127.0.0.1/status.json
 rc-service edge-lite-web status
 rc-service edge-lite-sync status
@@ -76,7 +98,7 @@ rc-update del edge-firewall default
 ```
 This removes only the edge_input table, not NetBird's tables. Do not leave the node unprotected on an untrusted network.
 
-The script does not configure BIOS power recovery, router DHCP, NVRs, central access policies, full system upgrades or automatic backups beyond its pre-install configuration copies. It has not yet been physically tested on Angela or Loki.
+The script does not configure BIOS power recovery, router DHCP, NVRs, central access policies, full system upgrades or automatic backups beyond its pre-install configuration copies. Check each site's routing and access again after a hardware swap.
 
 ## Family hostname and security
 
