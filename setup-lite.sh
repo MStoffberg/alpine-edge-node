@@ -321,7 +321,7 @@ fi
 if jq -e '.management.connected and .sshServer.enabled' <<< "$nb_state" >/dev/null; then
   info 'NetBird SSH is listening. JWT authentication still needs a separate real login test.'
 else
-  info 'NetBird SSH is not ready. Check the peer SSH setting, the NetBird SSH policy, and --repair-netbird.'
+  info 'NetBird SSH was not ready at the time of the check. After the peer receives its settings, check netbird status and the dashboard SSH policy.'
 fi
 
 info 'Checking AdGuard Home executable (not just its path)'
@@ -576,12 +576,17 @@ dns_has_answer(){
        END {exit !ok}' <<< "$result"
 }
 
-# A listener can become ready before an encrypted upstream completes bootstrap.
-# Capture DNS replies so the administrator can tell SERVFAIL from a timeout.
+probe_adguard_dns(){
+  local address="$1" transport="$2"
+  dig -r "@$address" example.com A "$transport" +time=6 +tries=1 +noall +comments +answer
+}
+
+# Validate the address household clients will actually use. NetBird can DNAT
+# queries for 127.0.0.1:53 to its own resolver, even when AdGuard's socket is up.
 DNS_READY=false
 for attempt in 1 2 3; do
-  dns_udp=$(dig -r @127.0.0.1 example.com A +notcp +time=6 +tries=1 +noall +comments +answer 2>&1 || true)
-  dns_tcp=$(dig -r @127.0.0.1 example.com A +tcp +time=6 +tries=1 +noall +comments +answer 2>&1 || true)
+  dns_udp=$(probe_adguard_dns "$LAN_IP" +notcp 2>&1 || true)
+  dns_tcp=$(probe_adguard_dns "$LAN_IP" +tcp 2>&1 || true)
   if dns_has_answer "$dns_udp" && dns_has_answer "$dns_tcp"; then
     DNS_READY=true
     break
@@ -589,10 +594,10 @@ for attempt in 1 2 3; do
   if (( attempt < 3 )); then sleep 2; fi
 done
 if $DNS_READY; then
-  info 'AdGuard answered DNS queries over UDP and TCP'
+  info "AdGuard at $LAN_IP answered DNS queries over UDP and TCP"
   install -o adguard -g adguard -m 600 /dev/null /var/lib/adguard/.edge-bootstrap-complete
 else
-  printf '\nAdGuard UDP reply:\n%s\nAdGuard TCP reply:\n%s\n' "$dns_udp" "$dns_tcp" >&2
+  printf '\nAdGuard at %s UDP reply:\n%s\nAdGuard TCP reply:\n%s\n' "$LAN_IP" "$dns_udp" "$dns_tcp" >&2
   for resolver in 1.1.1.1 8.8.8.8; do
     printf '\nDirect DNS reply from %s:\n' "$resolver" >&2
     dig -r "@$resolver" example.com A +time=3 +tries=1 +noall +comments +answer >&2 || true
@@ -718,13 +723,19 @@ printf 'null\n' > "$work/stats"
 if curl -fsS --max-time 4 -K "$work/curl.conf" "$api/control/stats" > "$work/raw" && jq -e 'type=="object" and has("num_dns_queries")' "$work/raw" >/dev/null 2>&1; then
   jq '{queries:.num_dns_queries,blocked:.num_blocked_filtering}' "$work/raw" > "$work/stats"
 fi
-gateway=$(ip -4 route show default | awk 'NR==1{print $3}')
+default_route=$(ip -4 route show default)
+gateway=$(printf '%s\n' "$default_route" | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="via"){print $(i+1);exit}}')
+lan_if=$(printf '%s\n' "$default_route" | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')
+lan_ip=''
+if [ -n "$lan_if" ]; then
+  lan_ip=$(ip -4 -o addr show dev "$lan_if" scope global | awk 'NR==1{split($4,a,"/");print a[1]}')
+fi
 router=false
 [ -z "$gateway" ] || { ping -c 1 -W 1 "$gateway" >/dev/null 2>&1 && router=true; }
 vpn=false
 if netbird status --json 2>/dev/null | jq -e '.management.connected == true' >/dev/null 2>&1; then vpn=true; fi
 dns=false
-if nslookup example.com 127.0.0.1 >/dev/null 2>&1; then dns=true; fi
+if [ -n "$lan_ip" ] && nslookup example.com "$lan_ip" >/dev/null 2>&1; then dns=true; fi
 hardened=false
 if [ -e /etc/edge-lite/netbird-only ] || [ -e /etc/edge-lite/hardened ]; then hardened=true; fi
 sync=false
