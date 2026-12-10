@@ -83,8 +83,9 @@ Test AdGuard on the node's LAN IPv4 address. NetBird may redirect DNS addressed 
 ```sh
 rc-status
 netbird status
-dig @<node-LAN-IPv4> example.com A
-dig @<node-LAN-IPv4> example.com A +tcp
+LAN_IP=192.168.50.23  # Replace with the node's LAN IPv4 address.
+dig "@$LAN_IP" example.com A
+dig "@$LAN_IP" example.com A +tcp
 curl -fsS http://127.0.0.1/status.json
 rc-service edge-lite-web status
 rc-service edge-lite-sync status
