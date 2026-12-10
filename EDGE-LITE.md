@@ -70,6 +70,8 @@ Reserve the node's address on the destination router. Reboot after moving. The d
 
 ## Files and recovery
 
+Test AdGuard on the node's LAN IPv4 address. NetBird may redirect DNS addressed to `127.0.0.1:53` to its resolver on port `5053`. The Edge Lite installer and dashboard check the LAN address so this redirect does not report a healthy AdGuard instance as unavailable.
+
 - /etc/edge-lite/dashboard.json — non-secret household links and settings
 - /etc/edge-lite/adguard-auth.json — local API credentials, root only
 - /etc/edge-lite/sync.json — sync credentials, root only
@@ -81,7 +83,8 @@ Reserve the node's address on the destination router. Reboot after moving. The d
 ```sh
 rc-status
 netbird status
-nslookup example.com 127.0.0.1
+dig @<node-LAN-IPv4> example.com A
+dig @<node-LAN-IPv4> example.com A +tcp
 curl -fsS http://127.0.0.1/status.json
 rc-service edge-lite-web status
 rc-service edge-lite-sync status
