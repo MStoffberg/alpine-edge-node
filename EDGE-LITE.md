@@ -7,7 +7,7 @@ A simpler alternative to the original Go-based installer. Native Alpine/OpenRC, 
 Log in to the Alpine x86_64 node, become root, and keep a working SSH session/console available.
 
 ```sh
-apk add --no-cache bash curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && bash -n /root/setup-lite.sh && bash /root/setup-lite.sh
+apk add --no-cache curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/MStoffberg/alpine-edge-node/master/setup-lite.sh -o /root/setup-lite.sh && sh /root/setup-lite.sh
 ```
 
 Use the existing administrator account, e.g. `keiki`. On a fresh host the installer creates it if missing and prompts for its local console and `doas` password. Installation and firewall activation proceed automatically. Enter the hostname (e.g. `angela`), house display name, optional NetBird setup key, links to the main household portal, private router and NVR, and AdGuard credentials if required. Never paste secrets into GitHub or a chat.
@@ -16,11 +16,11 @@ For a fresh AdGuard installation, the wizard API is temporarily bound to loopbac
 
 ## NetBird-only remote administration
 
-New installations use NetBird's built-in SSH with JWT authentication, root login disabled, time synchronization and Remote Jobs enabled for debug bundles. The node uses a separate NetBird DNS listener at `127.0.0.1:5053` so AdGuard can serve DNS on port 53. Treat debug bundles as sensitive.
+New installations use NetBird's built-in SSH with JWT authentication, root login disabled, time synchronization and Remote Jobs enabled for debug bundles. The Alpine host uses Cloudflare `1.1.1.1` and Google `8.8.8.8` before the installer fetches packages. DHCP still supplies the address and gateway. The installer ignores DHCP-provided DNS with Alpine's default `udhcpc` and sets the equivalent hook policy when `dhcpcd.conf` exists. If `dhcpcd` is already running, the new policy takes effect the next time its daemon starts. The NetBird profile leaves the host resolver alone with `--disable-dns`, so use NetBird IPs for private services this node contacts. AdGuard's upstream resolvers and DHCP settings are separate. If the node cannot resolve GitHub for the initial download, copy in `setup-lite.sh` from a working machine and run `sh /root/setup-lite.sh`; the local copy can set DNS before installing Bash. Treat debug bundles as sensitive.
 
 In **NetBird → Access Control → Policies**, use **NetBird SSH**, source your administrator group and destination this node. Choose **Limited Access** and map your group to the local account `keiki`. Confirm the person signing in with SSO is in that source group and that the target peer has SSH enabled. Review any **Default** all-to-all policy for access to other peer services before handoff.
 
-Existing nodes keep their active NetBird connection on a normal rerun. To apply the secure NetBird profile settings on an existing connected node, use a local console or verified LAN SSH on that node and run:
+Existing nodes keep their active NetBird connection on a normal rerun. Only an initial install without NetBird state prompts for a setup key. If you skipped enrolment or installed NetBird separately, complete enrolment locally and rerun setup. To apply the secure NetBird profile settings on an existing connected node, use a local console or verified LAN SSH on that node and run:
 
 ```sh
 bash /root/setup-lite.sh --repair-netbird
