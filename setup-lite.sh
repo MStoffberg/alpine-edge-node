@@ -377,12 +377,27 @@ if [[ "$ready" != 1 ]]; then
   adguard_diagnostics
   fail 'AdGuard did not open both TCP and UDP port 53 as its service account.'
 fi
-dns_result="$(dig @127.0.0.1 example.com A +time=3 +tries=2 2>&1 || true)"
-if [[ "$dns_result" != *"status: NOERROR"* ]]; then
+dns_ok=0
+for dns_host in 127.0.0.1 ::1 "$LAN_IP"; do
+  dns_result="$(dig @"$dns_host" example.com A +time=3 +tries=1 2>&1 || true)"
+  if [[ "$dns_result" == *"status: NOERROR"* ]]; then
+    info "AdGuard DNS query succeeded via $dns_host"
+    dns_ok=1
+  else
+    printf '[edge] DNS probe via %s: %s\n' "$dns_host" "$(printf '%s\n' "$dns_result" | grep -E 'status:|timed out|no servers|communications error' | head -n 3 || true)"
+  fi
+done
+if [[ "$dns_ok" != 1 ]]; then
   adguard_diagnostics
-  fail 'AdGuard owns port 53 but the local DNS lookup failed. Check upstream DNS and the bind address.'
+  if [[ -e /var/lib/adguard/.edge-bootstrap-complete ]]; then
+    info 'Existing AdGuard is running, but all DNS probes failed. Check upstream DNS and access settings.'
+    [[ $(ask 'Continue reconfiguring existing node despite DNS failure? (yes/no)' 'no') == yes ]] || fail 'DNS check failed; configuration preserved.'
+  else
+    fail 'DNS queries failed on every address. Check AdGuard upstreams and client access settings.'
+  fi
+else
+  info 'AdGuard DNS verified on TCP/UDP 53 (listener ownership and successful query)'
 fi
-info 'AdGuard DNS verified on TCP/UDP 53'
 install -o adguard -g adguard -m 600 /dev/null /var/lib/adguard/.edge-bootstrap-complete
 
 
