@@ -526,18 +526,47 @@ router=false
 [ -z "$gateway" ] || { ping -c 1 -W 1 "$gateway" >/dev/null 2>&1 && router=true; }
 vpn=false
 if netbird status --json 2>/dev/null | jq -e '.management.connected == true' >/dev/null 2>&1; then vpn=true; fi
+# Check DNS on loopback and LAN; IPv4 loopback may be intercepted.
 dns=false
-if nslookup example.com 127.0.0.1 >/dev/null 2>&1; then dns=true; fi
+lan_ip=$(ip -4 -o addr show scope global | awk '$2!="wt0" {split($4,a,"/");print a[1];exit}')
+for dns_host in 127.0.0.1 ::1 "$lan_ip"; do
+  [ -n "$dns_host" ] || continue
+  if dig @"$dns_host" example.com A +time=2 +tries=1 2>/dev/null | grep -q 'status: NOERROR'; then dns=true; break; fi
+done
 hardened=false
 if [ -e /etc/edge-lite/netbird-only ] || [ -e /etc/edge-lite/hardened ]; then hardened=true; fi
+# Read only sanitised outcome/time from the private sync log.
 sync=false
-if rc-service edge-lite-sync status >/dev/null 2>&1; then sync=true; fi
+sync_result=unconfigured
+sync_last=''
+if [ -s /etc/edge-lite/sync.json ]; then
+  sync_result=stopped
+  if rc-service edge-lite-sync status >/dev/null 2>&1; then
+    sync=true
+    sync_result=unknown
+  fi
+  if [ -r /var/log/edge-lite-sync.log ]; then
+    # Upstream emits INFO/ERROR "Sync done"; early failures also log ERROR.
+    # The console logger's timestamp is the first field.
+    result=$(tail -n 1000 /var/log/edge-lite-sync.log | awk '
+      $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ {
+        if ($2=="INFO" && $3=="sync" && /AdGuardHome sync/) state="unknown"
+        if ($2=="INFO" && $3=="sync" && /Start sync/) state="syncing"
+        if ($2=="INFO" && $3=="sync" && /Sync done/) { state="success"; last=$1 }
+        if ($2=="ERROR" && ($3=="sync" || $3=="client")) state="failed"
+      }
+      END { if(state=="") state="unknown"; printf "%s|%s\n",state,last }
+    ')
+    sync_last=${result#*|}
+    if [ "$sync" = true ]; then sync_result=${result%%|*}; fi
+  fi
+fi
 uptime=$(cut -d. -f1 /proc/uptime)
 mem=$(awk '/MemTotal:/{t=$2}/MemAvailable:/{a=$2}END{if(t>0)printf "%d",(t-a)*100/t;else print 0}' /proc/meminfo)
 disk=$(df -P / | awk 'END{gsub(/%/,"",$5);print $5}')
-jq -n --slurpfile cfg "$cfg" --slurpfile stats "$work/stats" --arg timestamp "$(date -u +%FT%TZ)" --arg routerIP "$gateway" --argjson router "$router" --argjson vpn "$vpn" --argjson dns "$dns" --argjson sync "$sync" --argjson hardened "$hardened" --argjson uptime "$uptime" --argjson mem "$mem" --argjson disk "$disk" '{
+jq -n --slurpfile cfg "$cfg" --slurpfile stats "$work/stats" --arg timestamp "$(date -u +%FT%TZ)" --arg routerIP "$gateway" --argjson router "$router" --argjson vpn "$vpn" --argjson dns "$dns" --argjson sync "$sync" --arg syncResult "$sync_result" --arg syncLast "$sync_last" --argjson hardened "$hardened" --argjson uptime "$uptime" --argjson mem "$mem" --argjson disk "$disk" '{
   house:$cfg[0].house,host:$cfg[0].host,homeUrl:$cfg[0].homeUrl,nvrUrl:$cfg[0].nvrUrl,adguardPort:($cfg[0].adguardApi|split(":")|last),
-  timestamp:$timestamp,routerIP:$routerIP,router:$router,vpn:$vpn,dns:$dns,syncRunning:$sync,hardened:$hardened,uptime:$uptime,memory:$mem,disk:$disk,adguard:$stats[0]
+  timestamp:$timestamp,routerIP:$routerIP,router:$router,vpn:$vpn,dns:$dns,syncRunning:$sync,syncResult:$syncResult,syncLastSuccess:$syncLast,hardened:$hardened,uptime:$uptime,memory:$mem,disk:$disk,adguard:$stats[0]
 }' > "$web/.status.tmp"
 chmod 644 "$web/.status.tmp"
 mv -f "$web/.status.tmp" "$web/status.json"
@@ -601,7 +630,7 @@ cat > "$ui_stage/index.html" <<'HTML'
         <div class="bar-label"><span>Blocked traffic</span><strong id="blockedRate">—</strong></div><div class="bar"><progress id="blockedBar" max="100" value="0" aria-label="Blocked traffic percentage"></progress></div><p class="muted">Current AdGuard statistics period</p>
       </article>
       <article class="panel device"><div class="panel-head"><div><span class="eyebrow">EDGE NODE</span><h3 id="deviceName">Home server</h3></div><span class="mini-mark">LOCAL</span></div>
-        <div class="device-line"><span>Uptime</span><strong id="uptime">—</strong></div><div class="device-line"><span>Memory</span><strong id="memory">—</strong></div><div class="bar"><progress id="memoryBar" max="100" value="0" aria-label="Memory usage"></progress></div><div class="device-line"><span>Storage</span><strong id="disk">—</strong></div><div class="bar"><progress id="diskBar" max="100" value="0" aria-label="Disk usage"></progress></div><div class="device-line sync-line"><span>AdGuard sync service</span><strong class="state" id="sync">—</strong></div><small>Service state, not last successful sync.</small>
+        <div class="device-line"><span>Uptime</span><strong id="uptime">—</strong></div><div class="device-line"><span>Memory</span><strong id="memory">—</strong></div><div class="bar"><progress id="memoryBar" max="100" value="0" aria-label="Memory usage"></progress></div><div class="device-line"><span>Storage</span><strong id="disk">—</strong></div><div class="bar"><progress id="diskBar" max="100" value="0" aria-label="Disk usage"></progress></div><div class="device-line sync-line"><span>AdGuard sync</span><strong class="state" id="sync">—</strong></div><small id="syncDetail">Waiting for sync status…</small>
       </article>
     </div>
   </section>
@@ -640,8 +669,8 @@ async function refresh(){try{
  state('router',s.router,'Reachable','No ping reply');set('gateway',s.routerIP||'Unknown');state('dns',s.dns,'Responding','Unavailable');state('vpn',s.vpn,'Connected','Offline');
  set('queries',number(s.adguard?.queries));set('blocked',number(s.adguard?.blocked));
  const q=s.adguard?.queries,b=s.adguard?.blocked;percent('blockedRate','blockedBar',Number.isFinite(q)&&Number.isFinite(b)&&q>0?100*b/q:NaN);
- set('deviceName',s.host||'Home server');set('uptime',uptime(s.uptime));percent('memory','memoryBar',s.memory);percent('disk','diskBar',s.disk);state('sync',s.syncRunning,'Running','Not running');
- }catch{online(false,'Status unavailable');set('updated','No fresh data. Retrying automatically.');for(const id of ['router','dns','vpn','sync','queries','blocked','gateway','uptime']){set(id,'—');el(id).classList.remove('good','warn');}for(const [id,bar] of [['memory','memoryBar'],['disk','diskBar'],['blockedRate','blockedBar']])percent(id,bar,NaN);}}
+ set('deviceName',s.host||'Home server');set('uptime',uptime(s.uptime));percent('memory','memoryBar',s.memory);percent('disk','diskBar',s.disk);const syncLabels={success:'Synced',failed:'Sync failed',syncing:'Syncing',unknown:'Awaiting result',stopped:'Stopped',unconfigured:'Not configured'};const sr=s.syncResult||'unknown';const syncAge=Date.now()-Date.parse(s.syncLastSuccess||'');const stale=sr==='success'&&(!Number.isFinite(syncAge)||syncAge>35*60000||syncAge< -120000);set('sync',stale?'Sync overdue':(syncLabels[sr]||'Unknown'));el('sync').classList.toggle('good',sr==='success'&&!stale);el('sync').classList.toggle('warn',sr==='failed'||sr==='stopped'||stale);set('syncDetail',s.syncLastSuccess&&Number.isFinite(Date.parse(s.syncLastSuccess))?'Last successful: '+new Date(s.syncLastSuccess).toLocaleString():'No successful sync recorded yet');
+ }catch{online(false,'Status unavailable');set('syncDetail','Sync status unavailable');set('updated','No fresh data. Retrying automatically.');for(const id of ['router','dns','vpn','sync','queries','blocked','gateway','uptime']){set(id,'—');el(id).classList.remove('good','warn');}for(const [id,bar] of [['memory','memoryBar'],['disk','diskBar'],['blockedRate','blockedBar']])percent(id,bar,NaN);}}
 refresh();setInterval(refresh,30000);
 JS
 chmod 644 "$ui_stage/index.html" "$ui_stage/style.css" "$ui_stage/app.js"
@@ -913,6 +942,12 @@ if [[ $(ask 'Configure AdGuard pull-sync from House 3 over NetBird? (yes/no)' 'n
 #!/sbin/openrc-run
 command="/usr/local/bin/adguardhome-sync"
 command_args="run --config /etc/edge-lite/sync.json"
+# Keep logs private; do not expose the sync API to the household LAN.
+export LOG_FORMAT=console
+export LOG_LEVEL=info
+output_log="/var/log/edge-lite-sync.log"
+error_log="/var/log/edge-lite-sync.log"
+start_pre(){ checkpath -f -m 0600 -o root:root /var/log/edge-lite-sync.log; }
 supervisor=supervise-daemon
 pidfile="/run/edge-lite-sync.pid"
 respawn_delay=30
